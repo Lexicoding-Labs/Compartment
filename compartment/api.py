@@ -415,9 +415,7 @@ def create_app(
     def forget(id: str, who=Depends(editor)):
         with store.transaction() as tx:
             check(tx, who, id, "memory")
-            tx.sql("DELETE FROM edges WHERE src=? OR dst=?", (id, id))
-            tx.sql("DELETE FROM nodes WHERE id=?", (id,))
-            tx.audit(who["name"], "delete.memory", id, {})
+            tx.delete(id, who["name"], "delete.memory")
         return {"ok": True}
 
     @app.post("/api/v1/schedules")

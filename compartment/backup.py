@@ -8,7 +8,7 @@ import os
 import zipfile
 from pathlib import Path
 
-from .store import Store, canonical, require
+from .store import JOURNAL_VERSION, Store, canonical, require
 
 TABLES = {
     "schema_versions": ["version"],
@@ -35,7 +35,7 @@ def backup(store, path):
 
 
 def restore(store, path):
-    store.initialize()
+    store.initialize(migrate=False)
     with zipfile.ZipFile(path) as z, store.transaction() as tx:
         require(
             not tx.all() and not tx.sql("SELECT 1 FROM journal").fetchone(),
@@ -50,9 +50,12 @@ def restore(store, path):
             "Invalid snapshot signature",
         )
         data = json.loads(raw)
+        versions = sorted(
+            row["version"] for row in data["tables"]["schema_versions"]
+        )
         require(
             data["format"] == 1
-            and data["tables"]["schema_versions"] == [{"version": 1}],
+            and versions in ([1], [1, JOURNAL_VERSION]),
             "Unsupported snapshot",
         )
         for name in ("nodes", "edges", "journal"):
@@ -68,7 +71,12 @@ def restore(store, path):
             )
             for row in data["tables"][name]:
                 tx.sql(q, [row[c] for c in cols])
-        require(tx.verify_journal() == data["head"], "Audit head mismatch")
+        if versions == [1, JOURNAL_VERSION]:
+            tx.sql("INSERT INTO schema_versions VALUES (?)", (JOURNAL_VERSION,))
+        head = tx.verify_journal(allow_legacy=versions == [1])
+        require(head == data["head"], "Audit head mismatch")
+        if versions == [1]:
+            tx.upgrade_journal()
         for n in tx.all("evidence"):
             checksum = n["body"]["sha256"]
             raw = z.read("artifacts/" + checksum)
