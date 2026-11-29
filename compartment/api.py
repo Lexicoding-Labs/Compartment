@@ -13,7 +13,7 @@ from fastapi.responses import JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from . import chat, coordination, engine, org, runtime
+from . import capacity, chat, coordination, engine, org, runtime
 from . import governance as gov
 from .store import Fault, Store, require
 
@@ -110,6 +110,54 @@ class Policy(BaseModel):
     budget_microusd: int = Field(ge=0, le=10**10)
     disabled_tools: list[str]
     stopped: bool
+    max_active_runs_per_account: int = Field(
+        default=capacity.DEFAULTS["max_active_runs_per_account"], ge=1, le=25
+    )
+    max_active_runs_per_project: int = Field(
+        default=capacity.DEFAULTS["max_active_runs_per_project"], ge=1, le=100
+    )
+    max_active_runs: int = Field(
+        default=capacity.DEFAULTS["max_active_runs"], ge=1, le=1000
+    )
+    max_runs_per_account: int = Field(
+        default=capacity.DEFAULTS["max_runs_per_account"], ge=1, le=1000
+    )
+    max_runs_per_project: int = Field(
+        default=capacity.DEFAULTS["max_runs_per_project"], ge=1, le=10000
+    )
+    max_runs: int = Field(
+        default=capacity.DEFAULTS["max_runs"], ge=1, le=100000
+    )
+    max_schedules_per_account: int = Field(
+        default=capacity.DEFAULTS["max_schedules_per_account"], ge=1, le=50
+    )
+    max_schedules_per_project: int = Field(
+        default=capacity.DEFAULTS["max_schedules_per_project"], ge=1, le=200
+    )
+    max_schedules: int = Field(
+        default=capacity.DEFAULTS["max_schedules"], ge=1, le=2000
+    )
+    max_pending_tasks_per_project: int = Field(
+        default=capacity.DEFAULTS["max_pending_tasks_per_project"], ge=1, le=1000
+    )
+    max_pending_tasks: int = Field(
+        default=capacity.DEFAULTS["max_pending_tasks"], ge=1, le=10000
+    )
+    max_meetings_per_project: int = Field(
+        default=capacity.DEFAULTS["max_meetings_per_project"], ge=1, le=10000
+    )
+    max_meetings: int = Field(
+        default=capacity.DEFAULTS["max_meetings"], ge=1, le=100000
+    )
+    max_nodes: int = Field(
+        default=capacity.DEFAULTS["max_nodes"], ge=1000, le=1000000
+    )
+    schedule_batch_size: int = Field(
+        default=capacity.DEFAULTS["schedule_batch_size"], ge=1, le=25
+    )
+    schedule_min_delay: int = Field(
+        default=capacity.DEFAULTS["schedule_min_delay"], ge=1, le=3600
+    )
 
 
 class AgentEdit(BaseModel):
@@ -290,6 +338,7 @@ def create_app(
                     else [r.model_dump() for r in payload.rules],
                     "live" if providers else "fixture",
                     payload.missing_ticket,
+                    creator=who["name"],
                 )
             }
 
@@ -434,6 +483,7 @@ def create_app(
                     who["project"],
                     "webhook/" + key,
                     "live" if providers else "fixture",
+                    creator=who["name"],
                 )
             }
 
@@ -507,9 +557,8 @@ def create_app(
     @app.patch("/api/v1/schedules/{id}")
     def toggle_schedule(id: str, data: dict, who=Depends(editor)):
         with store.transaction() as tx:
-            check(tx, who, id, "schedule")
             require(isinstance(data.get("enabled"), bool), "Specify enabled", 422)
-            return tx.change(id, who["name"], enabled=data["enabled"])
+            return gov.toggle_schedule(tx, who, id, data["enabled"])
 
     @app.put("/api/v1/departments/{id}")
     def configure_department(id: str, data: dict, who=Depends(admin)):
@@ -583,8 +632,12 @@ def create_app(
     @app.post("/internal/claim", dependencies=[Depends(internal)])
     def claim(body: Worker):
         with store.transaction() as tx:
-            gov.tick(tx, "live" if providers else "fixture")
             return runtime.claim(tx, body.worker, providers)
+
+    @app.post("/internal/tick", dependencies=[Depends(internal)])
+    def tick():
+        with store.transaction() as tx:
+            return {"expanded": gov.tick(tx, "live" if providers else "fixture")}
 
     @app.post("/internal/tasks/{tid}/requests", dependencies=[Depends(internal)])
     def agent_request(tid: str, data: dict):

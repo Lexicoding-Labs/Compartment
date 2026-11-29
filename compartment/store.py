@@ -17,6 +17,7 @@ DDL = [
         id TEXT PRIMARY KEY, kind TEXT NOT NULL, run TEXT NOT NULL, access TEXT NOT NULL,
         origin TEXT NOT NULL, created DOUBLE PRECISION NOT NULL, body TEXT NOT NULL)""",
     "CREATE INDEX IF NOT EXISTS nodes_run_kind ON nodes(run,kind)",
+    "CREATE INDEX IF NOT EXISTS nodes_kind_created ON nodes(kind,created,id)",
     """CREATE TABLE IF NOT EXISTS edges (
         src TEXT REFERENCES nodes(id), dst TEXT REFERENCES nodes(id), reason TEXT NOT NULL,
         PRIMARY KEY(src,dst,reason))""",
@@ -121,18 +122,20 @@ class Tx:
         )
         return self.decode(row)
 
-    def all(self, kind=None, run=None):
+    def all(self, kind=None, run=None, limit=None):
         filters, args = [], []
         for name, val in (("kind", kind), ("run", run)):
             if val is not None:
                 filters.append(name + "=?")
                 args.append(val)
         where = " WHERE " + " AND ".join(filters) if filters else ""
+        query = "SELECT * FROM nodes" + where + " ORDER BY created,id"
+        if limit is not None:
+            query += " LIMIT ?"
+            args.append(limit)
         return [
             self.decode(r)
-            for r in self.sql(
-                "SELECT * FROM nodes" + where + " ORDER BY created,id", args
-            )
+            for r in self.sql(query, args)
         ]
 
     def add(

@@ -1,4 +1,5 @@
 from .contracts import OUTPUTS
+from . import capacity
 from .store import require
 
 DEPARTMENTS = {
@@ -53,7 +54,8 @@ OWNERS = {
 
 
 def seed(tx):
-    if not tx.all("policy"):
+    policies = tx.all("policy")
+    if not policies:
         tx.add(
             "policy",
             {
@@ -64,9 +66,18 @@ def seed(tx):
                 "fanout": 5,
                 "depth": 4,
                 "disabled_tools": [],
+                **capacity.DEFAULTS,
             },
             id="policy",
         )
+    else:
+        missing = {
+            key: value
+            for key, value in capacity.DEFAULTS.items()
+            if key not in policies[0]["body"]
+        }
+        if missing:
+            tx.change("policy", "migration", **missing)
     registered = {n["id"] for n in tx.all("tool")}
     for name in sorted(set(TOOLS.values())):
         if "tool/" + name in registered:

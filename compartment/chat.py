@@ -3,6 +3,7 @@
 import time
 from uuid import NAMESPACE_URL, uuid5
 
+from . import capacity
 from .org import capable, holder
 from .store import canonical, require
 
@@ -63,6 +64,9 @@ def post(tx, who, rep, message, client_id, mode):
         not any(r["state"] in ("queued", "running", "waiting") for r in history),
         "Wait for the pending reply",
     )
+    capacity.require_run_room(
+        tx, who["project"], who["name"], count_history=False
+    )
     tid = str(uuid5(NAMESPACE_URL, rid + "/reply"))
     access = "operator/" + who["name"]
     tx.add(
@@ -76,6 +80,7 @@ def post(tx, who, rep, message, client_id, mode):
             "model_mode": mode,
             "message": message,
             "task": tid,
+            "created_by": who["name"],
         },
         id=rid,
         run=rid,
