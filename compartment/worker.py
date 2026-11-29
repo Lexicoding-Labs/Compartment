@@ -248,7 +248,15 @@ def work_once(client, worker):
     claim.raise_for_status()
     job = claim.json()
     if not job:
-        return False
+        tick = client.post("/internal/tick")
+        tick.raise_for_status()
+        if not tick.json()["expanded"]:
+            return False
+        claim = client.post("/internal/claim", json={"worker": worker})
+        claim.raise_for_status()
+        job = claim.json()
+        if not job:
+            return False
     body = {"lease": job["lease"]}
     base = "/internal/tasks/" + job["id"]
     try:

@@ -1,6 +1,7 @@
+import math
 import time
 
-from . import coordination, engine
+from . import capacity, coordination, engine
 from .store import require
 
 
@@ -67,8 +68,12 @@ def memory(tx, who, run, scope, owner, claim, source, confidence, ttl):
 
 
 def schedule(tx, who, kind, interval, due, run=None):
+    policy = capacity.limits(tx)
     require(
-        kind in ("operation", "meeting") and 60 <= interval <= 31536000,
+        kind in ("operation", "meeting")
+        and 60 <= interval <= 31536000
+        and math.isfinite(due)
+        and due >= time.time() + policy["schedule_min_delay"],
         "Invalid schedule",
         422,
     )
@@ -79,6 +84,7 @@ def schedule(tx, who, kind, interval, due, run=None):
     )
     if kind == "meeting":
         require(run and may_read(tx, who, tx.get(run, "run")), "Run unavailable", 404)
+    capacity.require_schedule_room(tx, who["project"], who["name"])
     return tx.add(
         "schedule",
         {
@@ -88,6 +94,7 @@ def schedule(tx, who, kind, interval, due, run=None):
             "due": due,
             "target": run,
             "enabled": True,
+            "created_by": who["name"],
         },
         origin=who["name"],
         access="org",
@@ -95,19 +102,21 @@ def schedule(tx, who, kind, interval, due, run=None):
 
 
 def extra_meeting(tx, run, participants, agenda, context, trigger):
-    require(tx.get(run, "run")["body"]["status"] == "active", "Run closed")
+    owner = tx.get(run, "run")
+    require(owner["body"]["status"] == "active", "Run closed")
     require(
         "chat_owner" not in tx.get(run)["body"],
         "This run is a representative conversation",
         422,
     )
+    capacity.require_meeting_room(tx, owner["body"]["operator"])
     plan = engine.by_step(tx, run, "plan")["id"]
     mid = coordination.meeting(tx, run, plan, participants, agenda, context, trigger)
     engine.task(tx, run, "meeting", mid, meeting=mid)
     return mid
 
 
-def trigger(tx, project, key, mode, target=None):
+def trigger(tx, project, key, mode, target=None, creator=None):
     old = [
         n
         for n in tx.all("trigger")
@@ -115,6 +124,7 @@ def trigger(tx, project, key, mode, target=None):
     ]
     if old:
         return old[0]["body"]["result"]
+    creator = creator or project
     if target:
         require(
             tx.get(target, "run")["body"]["operator"] == project, "Run unavailable", 404
@@ -128,28 +138,81 @@ def trigger(tx, project, key, mode, target=None):
             "schedule",
         )
     else:
-        rid = engine.start(tx, project, mode=mode)
-    tx.add("trigger", {"project": project, "key": key, "result": rid}, parent=rid)
+        rid = engine.start(tx, project, mode=mode, creator=creator)
+    tx.add(
+        "trigger",
+        {"project": project, "key": key, "result": rid},
+        parent=rid,
+        origin=creator,
+    )
     return rid
 
 
 def tick(tx, mode):
     if tx.get("policy")["body"]["stopped"]:
-        return
+        return 0
+    policy = capacity.limits(tx)
     now = time.time()
-    for s in tx.all("schedule"):
+    handled = 0
+    expanded = 0
+    for s in tx.all("schedule", limit=policy["max_schedules"]):
         b = s["body"]
         if b["enabled"] and b["due"] <= now:
             target = b["target"]
             if target and tx.get(target)["body"]["status"] != "active":
+                if handled >= policy["schedule_batch_size"]:
+                    break
+                handled += 1
                 tx.change(s["id"], "clock", enabled=False, error="Target run closed")
                 continue
-            trigger(tx, b["project"], s["id"] + "/" + str(b["due"]), mode, target)
             # Coalesce missed intervals into one run and preserve the original cadence.
             next_due = (
                 b["due"] + (1 + int((now - b["due"]) // b["interval"])) * b["interval"]
             )
-            tx.change(s["id"], "clock", due=next_due)
+            creator = b.get("created_by", s["origin"])
+            room = (
+                capacity.meeting_room(tx, b["project"])
+                if target
+                else capacity.run_room(tx, b["project"], creator)
+            )
+            if not room:
+                continue
+            if handled >= policy["schedule_batch_size"]:
+                break
+            handled += 1
+            trigger(
+                tx,
+                b["project"],
+                s["id"] + "/" + str(b["due"]),
+                mode,
+                target,
+                creator,
+            )
+            tx.change(s["id"], "clock", due=next_due, error=None)
+            expanded += 1
+    return expanded
+
+
+def toggle_schedule(tx, who, id, enabled):
+    schedule = tx.get(id, "schedule")
+    require(may_read(tx, who, schedule), "Record unavailable", 404)
+    if not enabled:
+        return tx.change(id, who["name"], enabled=False)
+    body = schedule["body"]
+    require(
+        math.isfinite(body["due"]) and 60 <= body["interval"] <= 31536000,
+        "Invalid schedule",
+        422,
+    )
+    threshold = time.time() + capacity.limits(tx)["schedule_min_delay"]
+    steps = max(0, math.ceil((threshold - body["due"]) / body["interval"]))
+    return tx.change(
+        id,
+        who["name"],
+        enabled=True,
+        due=body["due"] + steps * body["interval"],
+        error=None,
+    )
 
 
 def view(tx, who, run):

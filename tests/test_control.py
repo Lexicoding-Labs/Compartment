@@ -6,6 +6,7 @@ import time
 import unittest
 import zipfile
 from pathlib import Path
+from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 
@@ -26,6 +27,12 @@ ADMIN = {
 }
 VIEW = {"name": "reader", "project": "pilot", "role": "viewer", "token": "b" * 32}
 OTHER = {"name": "other", "project": "other", "role": "operator", "token": "c" * 32}
+COLLAB = {
+    "name": "collaborator",
+    "project": "pilot",
+    "role": "operator",
+    "token": "d" * 32,
+}
 WORKER = "w" * 32
 
 
@@ -54,7 +61,7 @@ class Harness(unittest.TestCase):
             return self.tickets.get(key)
 
         self.api = TestClient(
-            create_app(self.store, [ADMIN, VIEW, OTHER], WORKER, [], adapter)
+            create_app(self.store, [ADMIN, VIEW, OTHER, COLLAB], WORKER, [], adapter)
         )
         self.api.__enter__()
         self.addCleanup(self.api.__exit__, None, None, None)
@@ -326,11 +333,13 @@ class Harness(unittest.TestCase):
             self.post("/api/v1/triggers/repeat", {})["id"],
             self.post("/api/v1/triggers/repeat", {})["id"],
         )
-        self.post("/api/v1/schedules", {"interval": 60, "due": time.time() - 122})
-        with self.store.transaction() as tx:
-            governance.tick(tx, "fixture")
-            governance.tick(tx, "fixture")
-            self.assertEqual(len(tx.all("run")), 3)
+        now = time.time()
+        self.post("/api/v1/schedules", {"interval": 60, "due": now + 60})
+        with patch("compartment.governance.time.time", return_value=now + 182):
+            with self.store.transaction() as tx:
+                governance.tick(tx, "fixture")
+                governance.tick(tx, "fixture")
+                self.assertEqual(len(tx.all("run")), 3)
         self.drain()
         m = self.one("meeting")
         with self.store.transaction() as tx:
@@ -339,6 +348,116 @@ class Harness(unittest.TestCase):
                 coordination.close_meeting(tx, m["id"], [], []), m["body"]["minutes"]
             )
             self.assertEqual(before, len(tx.all("task", self.run)))
+
+    def test_work_admission_and_scheduler_are_bounded(self):
+        with self.store.transaction() as tx:
+            tx.change(
+                "policy",
+                "admin",
+                max_active_runs_per_account=1,
+                max_active_runs_per_project=1,
+                max_active_runs=1,
+                max_schedules_per_account=2,
+                max_schedules_per_project=2,
+                max_schedules=3,
+                schedule_batch_size=1,
+            )
+        self.assertEqual(self.api.post("/api/v1/runs", json={}).status_code, 429)
+        self.assertEqual(
+            self.api.post(
+                "/api/v1/runs",
+                json={},
+                headers={"Authorization": "Bearer " + COLLAB["token"]},
+            ).status_code,
+            429,
+        )
+        self.assertEqual(
+            self.api.post(
+                "/api/v1/runs",
+                json={},
+                headers={"Authorization": "Bearer " + OTHER["token"]},
+            ).status_code,
+            429,
+        )
+
+        now = time.time()
+        self.assertEqual(
+            self.api.post(
+                "/api/v1/schedules", json={"interval": 60, "due": now}
+            ).status_code,
+            422,
+        )
+        for offset in (60, 61):
+            self.post(
+                "/api/v1/schedules",
+                {
+                    "kind": "meeting",
+                    "run": self.run,
+                    "interval": 60,
+                    "due": now + offset,
+                },
+            )
+        schedule = self.store_snapshot("schedule")[0]
+        self.api.patch(
+            "/api/v1/schedules/" + schedule["id"], json={"enabled": False}
+        ).raise_for_status()
+        with patch("compartment.governance.time.time", return_value=now + 70):
+            resumed = self.api.patch(
+                "/api/v1/schedules/" + schedule["id"], json={"enabled": True}
+            )
+        resumed.raise_for_status()
+        self.assertGreaterEqual(resumed.json()["due"], now + 100)
+        self.assertEqual(
+            self.api.post(
+                "/api/v1/schedules",
+                json={"interval": 60, "due": now + 62},
+            ).status_code,
+            429,
+        )
+        with patch("compartment.governance.time.time", return_value=now + 70):
+            before = len(self.store_snapshot("meeting"))
+            self.assertIsNotNone(self.claim())
+            self.assertEqual(len(self.store_snapshot("meeting")), before)
+            tick = self.post("/internal/tick", {}, True)
+            self.assertEqual(tick["expanded"], 1)
+            self.assertEqual(len(self.store_snapshot("meeting")), before + 1)
+        with self.store.transaction() as tx:
+            tx.change(
+                "policy",
+                "admin",
+                max_meetings_per_project=1,
+                max_meetings=1,
+            )
+        self.assertEqual(
+            self.api.post(
+                "/api/v1/runs/" + self.run + "/meetings",
+                json={
+                    "participants": ["planning-rep", "quality-rep"],
+                    "agenda": "Review capacity",
+                    "context": [],
+                },
+            ).status_code,
+            429,
+        )
+        self.post(
+            "/api/v1/runs/" + self.run + "/intervene", {"command": "cancel"}
+        )
+        with self.store.transaction() as tx:
+            tx.change(
+                "policy",
+                "admin",
+                max_active_runs_per_account=2,
+                max_active_runs_per_project=2,
+                max_active_runs=2,
+                max_runs_per_account=1,
+                max_runs_per_project=1,
+                max_runs=1,
+            )
+        self.assertEqual(self.api.post("/api/v1/runs", json={}).status_code, 429)
+
+    def store_snapshot(self, kind):
+        with self.store.transaction(write=False) as tx:
+            return tx.all(kind)
 
     def test_backup_restore_and_tamper(self):
         self.drain()
