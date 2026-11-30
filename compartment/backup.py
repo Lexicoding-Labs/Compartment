@@ -68,7 +68,11 @@ def restore(store, path):
             )
             for row in data["tables"][name]:
                 tx.sql(q, [row[c] for c in cols])
-        require(tx.verify_journal() == data["head"], "Audit head mismatch")
+        require(
+            tx.verify_journal(allow_legacy=True) == data["head"],
+            "Audit head mismatch",
+        )
+        tx.upgrade_journal()
         for n in tx.all("evidence"):
             checksum = n["body"]["sha256"]
             raw = z.read("artifacts/" + checksum)
