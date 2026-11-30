@@ -327,6 +327,7 @@ class Harness(unittest.TestCase):
         self.api.delete("/api/v1/memory/" + removable).raise_for_status()
         self.assertFalse(self.api.get(path + "/search?q=removable").json())
         self.assertNotIn(removable, self.api.get(path).text)
+        self.api.get("/api/v1/audit/integrity").raise_for_status()
 
     def test_schedule_and_meeting_deduplication(self):
         self.assertEqual(
@@ -797,11 +798,57 @@ class Harness(unittest.TestCase):
             ).json()["inbox"]
         )
 
-    def test_record_tamper_is_detected(self):
+    def test_complete_node_tamper_is_detected(self):
         with self.store.transaction() as tx:
-            tx.sql("UPDATE nodes SET body='{}' WHERE id='policy'")
-            with self.assertRaisesRegex(Fault, "differs"):
+            id = tx.add(
+                "audit-probe",
+                {"value": "safe"},
+                run=self.run,
+                access="private",
+                origin="test",
+            )
+            node = tx.get(id)
+            mutations = {
+                "kind": "tampered-kind",
+                "run": "tampered-run",
+                "access": "org",
+                "origin": "tampered-origin",
+                "created": node["created"] + 1,
+                "body": "{}",
+            }
+            for field, value in mutations.items():
+                with self.subTest(field=field):
+                    tx.sql(
+                        "UPDATE nodes SET " + field + "=? WHERE id=?", (value, id)
+                    )
+                    with self.assertRaisesRegex(Fault, "record differs"):
+                        tx.verify_journal()
+                    original = (
+                        json.dumps(node[field]) if field == "body" else node[field]
+                    )
+                    tx.sql(
+                        "UPDATE nodes SET " + field + "=? WHERE id=?", (original, id)
+                    )
+            changed = "tampered-id"
+            tx.sql("UPDATE nodes SET id=? WHERE id=?", (changed, id))
+            with self.assertRaisesRegex(Fault, "record differs"):
                 tx.verify_journal()
+            tx.sql("UPDATE nodes SET id=? WHERE id=?", (id, changed))
+
+    def test_deleted_lineage_is_detected(self):
+        with self.store.transaction() as tx:
+            src = tx.add("audit-probe", {"side": "source"})
+            dst = tx.add("audit-probe", {"side": "destination"})
+            tx.link(src, dst, "test lineage")
+            tx.sql(
+                "DELETE FROM edges WHERE src=? AND dst=? AND reason=?",
+                (src, dst, "test lineage"),
+            )
+            with self.assertRaisesRegex(Fault, "lineage differs"):
+                tx.verify_journal()
+            tx.sql(
+                "INSERT INTO edges VALUES (?,?,?)", (src, dst, "test lineage")
+            )
 
 
 if __name__ == "__main__":
