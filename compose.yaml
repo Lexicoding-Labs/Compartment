@@ -29,6 +29,7 @@ services:
       DATABASE_URL: postgresql://compartment:${POSTGRES_PASSWORD}@db/compartment
       ARTIFACT_DIR: /data/artifacts
       AUDIT_KEY: ${AUDIT_KEY:?Run ops/configure.py}
+      COMPARTMENT_ADOPT_LEGACY_AUDIT: ${COMPARTMENT_ADOPT_LEGACY_AUDIT:-0}
       OPERATOR_TOKEN: ${OPERATOR_TOKEN:?Run ops/configure.py}
       WORKER_TOKEN: ${WORKER_TOKEN:?Run ops/configure.py}
       TICKET_TOKEN: ${TICKET_TOKEN:?Run ops/configure.py}

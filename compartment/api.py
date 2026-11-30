@@ -168,7 +168,12 @@ def create_app(
                 and p.get("name"),
                 "Invalid model route",
             )
-        store.initialize()
+        legacy_adoption = os.environ.get("COMPARTMENT_ADOPT_LEGACY_AUDIT", "0")
+        require(
+            legacy_adoption in ("0", "1"),
+            "COMPARTMENT_ADOPT_LEGACY_AUDIT must be 0 or 1",
+        )
+        store.initialize(adopt_legacy=legacy_adoption == "1")
         with store.transaction() as tx:
             org.seed(tx)
         yield
@@ -415,9 +420,7 @@ def create_app(
     def forget(id: str, who=Depends(editor)):
         with store.transaction() as tx:
             check(tx, who, id, "memory")
-            tx.sql("DELETE FROM edges WHERE src=? OR dst=?", (id, id))
-            tx.sql("DELETE FROM nodes WHERE id=?", (id,))
-            tx.audit(who["name"], "delete.memory", id, {})
+            tx.delete(id, who["name"], "delete.memory")
         return {"ok": True}
 
     @app.post("/api/v1/schedules")
