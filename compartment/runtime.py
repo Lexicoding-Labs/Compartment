@@ -3,7 +3,7 @@ import time
 
 from . import chat
 from . import coordination as coord
-from .contracts import validate
+from .contracts import validate, validate_ticket_receipt
 from .engine import (
     PLAYBOOK,
     allocate,
@@ -421,11 +421,14 @@ def finish(tx, tid, lease, result):
             "Reviewer verdict contradicts the reproduced check",
         )
     if step == "ticket":
+        intent = tx.get(b["intent"], "intent") if b.get("intent") else None
         require(
-            b.get("intent") and tx.get(b["intent"])["body"]["status"] == "confirmed",
+            intent and intent["body"]["status"] == "confirmed",
             "Dispatch receipt required",
         )
-        result = tx.get(b["intent"])["body"]["receipt"]
+        result = validate_ticket_receipt(
+            intent["body"]["receipt"], tid, intent["body"]["action"]
+        )
     validate(TOOLS[step], result)
     if step == "chat":
         tx.change(

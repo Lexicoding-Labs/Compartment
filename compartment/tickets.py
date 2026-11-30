@@ -8,6 +8,7 @@ import sqlite3
 from fastapi import FastAPI, Header, HTTPException
 
 app = FastAPI(title="Compartment sandbox ticket service", docs_url=None)
+TARGET = "sandbox/integration-tickets"
 
 
 @app.get("/health")
@@ -26,6 +27,15 @@ def ticket_db(auth):
     return db
 
 
+def receipt(key, raw):
+    return {
+        "id": key,
+        "status": "open",
+        "target": TARGET,
+        "parameters": json.loads(raw),
+    }
+
+
 @app.put("/tickets/{key}")
 def ticket(key: str, body: dict, authorization: str = Header(default="")):
     db = ticket_db(authorization)
@@ -33,14 +43,12 @@ def ticket(key: str, body: dict, authorization: str = Header(default="")):
         raw = json.dumps(body, sort_keys=True)
         with db:
             db.execute("INSERT OR IGNORE INTO tickets VALUES (?,?)", (key, raw))
-            if (
-                db.execute("SELECT params FROM tickets WHERE key=?", (key,)).fetchone()[
-                    0
-                ]
-                != raw
-            ):
+            stored = db.execute(
+                "SELECT params FROM tickets WHERE key=?", (key,)
+            ).fetchone()[0]
+            if stored != raw:
                 raise HTTPException(409, "Idempotency key mismatch")
-        return {"id": key, "status": "open", "target": "sandbox/integration-tickets"}
+        return receipt(key, stored)
     finally:
         db.close()
 
@@ -49,8 +57,11 @@ def ticket(key: str, body: dict, authorization: str = Header(default="")):
 def lookup(key: str, authorization: str = Header(default="")):
     db = ticket_db(authorization)
     try:
-        if not db.execute("SELECT 1 FROM tickets WHERE key=?", (key,)).fetchone():
+        stored = db.execute(
+            "SELECT params FROM tickets WHERE key=?", (key,)
+        ).fetchone()
+        if not stored:
             raise HTTPException(404)
-        return {"id": key, "status": "open", "target": "sandbox/integration-tickets"}
+        return receipt(key, stored[0])
     finally:
         db.close()
