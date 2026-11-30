@@ -73,6 +73,7 @@ def run_test(out, chromium, endpoint, model, exercise_fallback=False):
             "ARTIFACT_DIR": str(tmp / "artifacts"),
             "AUDIT_KEY": secrets.token_hex(24),
             "COMPARTMENT_ADOPT_LEGACY_AUDIT": "0",
+            "LAB_ATTESTATION_KEY": secrets.token_hex(24),
             "OPERATOR_TOKEN": secrets.token_hex(24),
             "WORKER_TOKEN": secrets.token_hex(24),
             "TICKET_TOKEN": secrets.token_hex(24),
@@ -118,10 +119,15 @@ def run_test(out, chromium, endpoint, model, exercise_fallback=False):
         processes = []
         servers = []
 
-        def start(args, name):
+        def start(args, name, exclude=()):
+            child_env = {k: v for k, v in env.items() if k not in exclude}
             with (tmp / (name + ".log")).open("ab") as log:
                 p = subprocess.Popen(
-                    [sys.executable, *args], cwd=root, env=env, stdout=log, stderr=log
+                    [sys.executable, *args],
+                    cwd=root,
+                    env=child_env,
+                    stdout=log,
+                    stderr=log,
                 )
             processes.append(p)
             return p
@@ -166,7 +172,11 @@ def run_test(out, chromium, endpoint, model, exercise_fallback=False):
 
         def plane():
             ctl = start_control()
-            w = start(["-m", "compartment.worker"], "worker")
+            w = start(
+                ["-m", "compartment.worker"],
+                "worker",
+                exclude=("LAB_ATTESTATION_KEY",),
+            )
             return ctl, w
 
         def audit(client, keep):

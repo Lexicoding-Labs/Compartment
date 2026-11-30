@@ -13,9 +13,9 @@ from fastapi.responses import JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from . import chat, coordination, engine, org, runtime
+from . import capacity, chat, coordination, engine, org, runtime
 from . import governance as gov
-from .store import Fault, Store, require
+from .store import Fault, Store, digest, require
 
 
 class Rule(BaseModel):
@@ -60,6 +60,7 @@ class Lease(BaseModel):
 
 class Result(Lease):
     result: dict
+    attestation: dict | None = None
 
 
 class Failure(Lease):
@@ -110,6 +111,54 @@ class Policy(BaseModel):
     budget_microusd: int = Field(ge=0, le=10**10)
     disabled_tools: list[str]
     stopped: bool
+    max_active_runs_per_account: int = Field(
+        default=capacity.DEFAULTS["max_active_runs_per_account"], ge=1, le=25
+    )
+    max_active_runs_per_project: int = Field(
+        default=capacity.DEFAULTS["max_active_runs_per_project"], ge=1, le=100
+    )
+    max_active_runs: int = Field(
+        default=capacity.DEFAULTS["max_active_runs"], ge=1, le=1000
+    )
+    max_runs_per_account: int = Field(
+        default=capacity.DEFAULTS["max_runs_per_account"], ge=1, le=1000
+    )
+    max_runs_per_project: int = Field(
+        default=capacity.DEFAULTS["max_runs_per_project"], ge=1, le=10000
+    )
+    max_runs: int = Field(
+        default=capacity.DEFAULTS["max_runs"], ge=1, le=100000
+    )
+    max_schedules_per_account: int = Field(
+        default=capacity.DEFAULTS["max_schedules_per_account"], ge=1, le=50
+    )
+    max_schedules_per_project: int = Field(
+        default=capacity.DEFAULTS["max_schedules_per_project"], ge=1, le=200
+    )
+    max_schedules: int = Field(
+        default=capacity.DEFAULTS["max_schedules"], ge=1, le=2000
+    )
+    max_pending_tasks_per_project: int = Field(
+        default=capacity.DEFAULTS["max_pending_tasks_per_project"], ge=1, le=1000
+    )
+    max_pending_tasks: int = Field(
+        default=capacity.DEFAULTS["max_pending_tasks"], ge=1, le=10000
+    )
+    max_meetings_per_project: int = Field(
+        default=capacity.DEFAULTS["max_meetings_per_project"], ge=1, le=10000
+    )
+    max_meetings: int = Field(
+        default=capacity.DEFAULTS["max_meetings"], ge=1, le=100000
+    )
+    max_nodes: int = Field(
+        default=capacity.DEFAULTS["max_nodes"], ge=1000, le=1000000
+    )
+    schedule_batch_size: int = Field(
+        default=capacity.DEFAULTS["schedule_batch_size"], ge=1, le=25
+    )
+    schedule_min_delay: int = Field(
+        default=capacity.DEFAULTS["schedule_min_delay"], ge=1, le=3600
+    )
 
 
 class AgentEdit(BaseModel):
@@ -125,11 +174,16 @@ class Appointment(BaseModel):
 
 
 def create_app(
-    store=None, accounts=None, worker_key=None, providers=None, adapter=None
+    store=None,
+    accounts=None,
+    worker_key=None,
+    providers=None,
+    adapter=None,
+    attestation_key=None,
 ):
     @asynccontextmanager
     async def lifespan(app):
-        nonlocal store, accounts, worker_key, providers
+        nonlocal store, accounts, worker_key, providers, attestation_key
         if store is None:
             store = Store(
                 os.environ["DATABASE_URL"],
@@ -147,7 +201,8 @@ def create_app(
                 }
             ]
         worker_key = worker_key or os.environ["WORKER_TOKEN"]
-        keys = [a["token"] for a in accounts] + [worker_key]
+        attestation_key = attestation_key or os.environ["LAB_ATTESTATION_KEY"]
+        keys = [a["token"] for a in accounts] + [worker_key, attestation_key]
         require(
             all(len(k) >= 24 for k in keys) and len(keys) == len(set(keys)),
             "Use distinct credentials of at least 24 characters",
@@ -295,6 +350,7 @@ def create_app(
                     else [r.model_dump() for r in payload.rules],
                     "live" if providers else "fixture",
                     payload.missing_ticket,
+                    creator=who["name"],
                 )
             }
 
@@ -437,6 +493,7 @@ def create_app(
                     who["project"],
                     "webhook/" + key,
                     "live" if providers else "fixture",
+                    creator=who["name"],
                 )
             }
 
@@ -510,9 +567,8 @@ def create_app(
     @app.patch("/api/v1/schedules/{id}")
     def toggle_schedule(id: str, data: dict, who=Depends(editor)):
         with store.transaction() as tx:
-            check(tx, who, id, "schedule")
             require(isinstance(data.get("enabled"), bool), "Specify enabled", 422)
-            return tx.change(id, who["name"], enabled=data["enabled"])
+            return gov.toggle_schedule(tx, who, id, data["enabled"])
 
     @app.put("/api/v1/departments/{id}")
     def configure_department(id: str, data: dict, who=Depends(admin)):
@@ -567,27 +623,46 @@ def create_app(
             require(
                 len(recent) < spec["calls_per_minute"], "Tool rate limit reached", 429
             )
-            tx.add(
+            nonce = secrets.token_urlsafe(32)
+            grant = tx.add(
                 "tool_access",
                 {
                     "task": t["id"],
+                    "attempt": b["attempt"],
+                    "lease_sha256": digest(data["lease"]),
                     "tool": tool,
                     "version": spec["version"],
                     "adapter": spec["adapter"],
+                    "nonce_sha256": digest(nonce),
                     "lease_expiry": b["lease_until"],
+                    "status": "issued",
                 },
                 run=t["run"],
                 parent=t["id"],
                 origin=b["owner"],
                 reason="authorized tool invocation",
             )
-            return {"granted": True}
+            return {
+                "granted": True,
+                "grant": grant,
+                "task": t["id"],
+                "attempt": b["attempt"],
+                "lease_sha256": digest(data["lease"]),
+                "tool": tool,
+                "version": spec["version"],
+                "adapter": spec["adapter"],
+                "nonce": nonce,
+            }
 
     @app.post("/internal/claim", dependencies=[Depends(internal)])
     def claim(body: Worker):
         with store.transaction() as tx:
-            gov.tick(tx, "live" if providers else "fixture")
             return runtime.claim(tx, body.worker, providers)
+
+    @app.post("/internal/tick", dependencies=[Depends(internal)])
+    def tick():
+        with store.transaction() as tx:
+            return {"expanded": gov.tick(tx, "live" if providers else "fixture")}
 
     @app.post("/internal/tasks/{tid}/requests", dependencies=[Depends(internal)])
     def agent_request(tid: str, data: dict):
@@ -623,7 +698,14 @@ def create_app(
     @app.post("/internal/tasks/{tid}/finish", dependencies=[Depends(internal)])
     def finish(tid: str, body: Result):
         with store.transaction() as tx:
-            runtime.finish(tx, tid, body.lease, body.result)
+            runtime.finish(
+                tx,
+                tid,
+                body.lease,
+                body.result,
+                body.attestation,
+                attestation_key,
+            )
         return {"ok": True}
 
     @app.post("/internal/tasks/{tid}/fail", dependencies=[Depends(internal)])
@@ -643,10 +725,16 @@ def create_app(
             )
             n = tx.get(t["body"]["intent"], "intent")
             if n["body"]["status"] == "confirmed":
-                return n["body"]["receipt"]
+                return validate_ticket_receipt(
+                    n["body"]["receipt"], tid, n["body"]["action"]
+                )
             require(n["body"]["status"] == "prepared", "Review intent before retry")
             # The transaction gate fences policy edits and cancellation during the bounded call.
-            receipt = effect("PUT", tid, n["body"]["action"]["parameters"])
+            receipt = validate_ticket_receipt(
+                effect("PUT", tid, n["body"]["action"]["parameters"]),
+                tid,
+                n["body"]["action"],
+            )
             tx.change(n["id"], "adapter", status="confirmed", receipt=receipt)
             return receipt
 
@@ -656,8 +744,12 @@ def create_app(
             t = check(tx, who, tid, "task")
             b = t["body"]
             require(b["state"] == "blocked" and b.get("intent"), "No uncertain intent")
+            intent = tx.get(b["intent"], "intent")
             receipt = effect("GET", tid)
-            if receipt:
+            if receipt is not None:
+                receipt = validate_ticket_receipt(
+                    receipt, tid, intent["body"]["action"]
+                )
                 tx.change(b["intent"], who["name"], status="confirmed", receipt=receipt)
                 aid = tx.artifact(
                     t["run"], tid, who["name"], "reconciled receipt", receipt
@@ -690,7 +782,7 @@ def create_app(
                     )
             if tx.get(t["run"])["body"]["status"] == "active":
                 engine.close_ready(tx, t["run"])
-            return {"found": bool(receipt)}
+            return {"found": receipt is not None}
 
     resources = {
         "atlas": "atlas_case",

@@ -17,6 +17,7 @@ DDL = [
         id TEXT PRIMARY KEY, kind TEXT NOT NULL, run TEXT NOT NULL, access TEXT NOT NULL,
         origin TEXT NOT NULL, created DOUBLE PRECISION NOT NULL, body TEXT NOT NULL)""",
     "CREATE INDEX IF NOT EXISTS nodes_run_kind ON nodes(run,kind)",
+    "CREATE INDEX IF NOT EXISTS nodes_kind_created ON nodes(kind,created,id)",
     """CREATE TABLE IF NOT EXISTS edges (
         src TEXT REFERENCES nodes(id), dst TEXT REFERENCES nodes(id), reason TEXT NOT NULL,
         PRIMARY KEY(src,dst,reason))""",
@@ -98,6 +99,7 @@ class Store:
                 tx.adopt_legacy("operator-live", "explicit startup opt-in")
             else:
                 tx.verify_journal()
+            tx.upgrade_journal()
 
     @contextmanager
     def transaction(self, *, write=True, migrate=False):
@@ -170,17 +172,20 @@ class Tx:
         return row
 
     def all(self, kind=None, run=None):
+    def all(self, kind=None, run=None, limit=None):
         filters, args = [], []
         for name, val in (("kind", kind), ("run", run)):
             if val is not None:
                 filters.append(name + "=?")
                 args.append(val)
         where = " WHERE " + " AND ".join(filters) if filters else ""
+        query = "SELECT * FROM nodes" + where + " ORDER BY created,id"
+        if limit is not None:
+            query += " LIMIT ?"
+            args.append(limit)
         return [
             self.decode(r)
-            for r in self.sql(
-                "SELECT * FROM nodes" + where + " ORDER BY created,id", args
-            )
+            for r in self.sql(query, args)
         ]
 
     def add(
@@ -214,6 +219,7 @@ class Tx:
         self._append_audit(origin, "create." + kind, id, record)
         if parent:
             self.link(parent, id, reason)
+        self.audit(origin, "create." + kind, id, record)
         return id
 
     def change(self, id, actor, **fields):
@@ -226,6 +232,7 @@ class Tx:
         self._append_audit(
             actor, "update." + node["kind"], id, self.node_record(node)
         )
+        self.audit(actor, "update." + node["kind"], id, self.node_record(node))
         return body
 
     def link(self, src, dst, reason):
@@ -254,12 +261,22 @@ class Tx:
             )
         )
         self.verify_journal()
+        self.get(id)
+        edges = list(
+            self.sql(
+                "SELECT src,dst,reason FROM edges WHERE src=? OR dst=? "
+                "ORDER BY src,dst,reason",
+                (id, id),
+            )
+        )
         self.sql("DELETE FROM edges WHERE src=? OR dst=?", (id, id))
         self.sql("DELETE FROM nodes WHERE id=?", (id,))
         for edge in edges:
             record = self.edge_record(edge)
             self._append_audit(actor, "lineage.unlink", digest(record), record)
         self._append_audit(actor, action, id, {})
+            self.audit(actor, "lineage.unlink", digest(record), record)
+        self.audit(actor, action, id, {})
 
     def _append_audit(self, actor, action, subject, body):
         prev = self.sql(
@@ -272,37 +289,13 @@ class Tx:
         ).hexdigest()
         self.sql("INSERT INTO journal VALUES (?,?,?,?,?,?,?)", (*row, sig))
 
-    def journal_version(self):
+    def upgrade_journal(self):
+        if self.sql(
+            "SELECT 1 FROM journal WHERE action=? LIMIT 1", (JOURNAL_V2,)
+        ).fetchone():
+            self.verify_journal()
+            return
         if not self.sql("SELECT 1 FROM journal LIMIT 1").fetchone():
-            return 0
-        return (
-            2
-            if self.sql(
-                "SELECT 1 FROM journal WHERE action=? LIMIT 1", (JOURNAL_V2,)
-            ).fetchone()
-            else 1
-        )
-
-    @staticmethod
-    def _baseline(source, reference="", legacy_head=""):
-        baseline = {"source": source, "version": 2}
-        if source != "new-store":
-            baseline.update(
-                legacy_head=legacy_head,
-                limitation=LEGACY_LIMITATION,
-                reference=reference,
-            )
-        return baseline
-
-    def _start_journal(self, baseline):
-        self._append_audit(
-            "control", JOURNAL_V2, canonical(baseline), baseline
-        )
-
-    def _require_current_journal(self):
-        version = self.journal_version()
-        require(version != 1, LEGACY_ADOPTION_REQUIRED)
-        if version == 0:
             require(
                 not self.sql("SELECT 1 FROM nodes LIMIT 1").fetchone()
                 and not self.sql("SELECT 1 FROM edges LIMIT 1").fetchone(),
@@ -318,6 +311,9 @@ class Tx:
         require(version == 1, "Legacy audit journal unavailable")
         legacy_head = self.verify_legacy_journal()
         self._start_journal(self._baseline(source, reference, legacy_head))
+            return
+        self.verify_journal(allow_legacy=True)
+        self._append_audit("control", JOURNAL_V2, "store", {"version": 2})
         for row in self.sql("SELECT * FROM nodes ORDER BY id"):
             self._append_audit(
                 "control", JOURNAL_NODE, row["id"], self.node_record(row)
@@ -374,6 +370,10 @@ class Tx:
                     not journal_v2
                     and valid_baseline
                     and hmac.compare_digest(r["digest"], digest(baseline)),
+                require(
+                    not journal_v2
+                    and r["subject"] == "store"
+                    and hmac.compare_digest(r["digest"], digest({"version": 2})),
                     "Audit format failure",
                 )
                 journal_v2 = True
@@ -409,6 +409,7 @@ class Tx:
                 known_edges.remove(r["subject"])
             elif r["action"].startswith("state."):
                 require(False, "Audit format failure")
+        require(journal_v2 or allow_legacy, "Audit journal upgrade required")
         actual = {
             row["id"]: digest(
                 self.node_record(row) if journal_v2 else json.loads(row["body"])
@@ -441,6 +442,7 @@ class Tx:
         head, version = self._verify_journal(allow_legacy=True)
         require(version == 1, "Legacy audit journal unavailable")
         return head
+        return previous
 
     def artifact(self, run, task, actor, name, content, access="org"):
         data = canonical(content).encode()

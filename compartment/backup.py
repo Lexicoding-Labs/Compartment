@@ -121,18 +121,11 @@ def restore(store, path):
             )
             for row in data["tables"][name]:
                 tx.sql(q, [row[c] for c in cols])
-        version = tx.journal_version()
-        if version == 1:
-            adoption = data.get("legacy_adoption")
-            require(
-                adoption is None or adoption == legacy_adoption(data["head"]),
-                "Unsupported snapshot",
-            )
-            require(tx.verify_legacy_journal() == data["head"], "Audit head mismatch")
-            tx.adopt_legacy("signed-snapshot", hashlib.sha256(raw).hexdigest())
-        else:
-            require("legacy_adoption" not in data, "Unsupported snapshot")
-            require(tx.verify_journal() == data["head"], "Audit head mismatch")
+        require(
+            tx.verify_journal(allow_legacy=True) == data["head"],
+            "Audit head mismatch",
+        )
+        tx.upgrade_journal()
         for n in tx.all("evidence"):
             checksum = n["body"]["sha256"]
             raw = z.read("artifacts/" + checksum)

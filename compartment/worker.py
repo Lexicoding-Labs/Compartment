@@ -21,7 +21,7 @@ def rpc(client, method, params, rid=1):
     return res.json()["result"]
 
 
-def read_tool(name, job):
+def read_tool(name, job, arguments):
     with httpx.Client(
         base_url=os.environ["LAB_URL"],
         headers={"X-Task": job["id"], "Authorization": "Bearer " + job["lease"]},
@@ -41,8 +41,8 @@ def read_tool(name, job):
         catalog = rpc(c, "tools/list", {})
         if name not in {t["name"] for t in catalog["tools"]}:
             raise ValueError("Required tool unavailable")
-        reply = rpc(c, "tools/call", {"name": name, "arguments": {}})
-        return json.loads(reply["content"][0]["text"])
+        reply = rpc(c, "tools/call", {"name": name, "arguments": arguments})
+        return json.loads(reply["content"][0]["text"]), reply["attestation"]
 
 
 def deliberate(job):
@@ -193,8 +193,8 @@ def deliberate(job):
 def perform(job, read=None):
     if read is None:
 
-        def read(name):
-            return read_tool(name, job)
+        def read(name, arguments):
+            return read_tool(name, job, arguments)[0]
 
     step, inputs = job["step"], job["inputs"]
     if step == "plan":
@@ -206,7 +206,7 @@ def perform(job, read=None):
     if step in ("peer", "meeting", "chat"):
         return deliberate(job)
     if step == "inspect":
-        return read("inventory.inspect")
+        return read("inventory.inspect", {})
     if step == "draft":
         # Deliberately shallow v1 producer. The playbook tests whether QA detects this defect.
         p = inputs["primary"]
@@ -218,19 +218,14 @@ def perform(job, read=None):
             "revision": 1,
         }
     if step in ("review", "verify"):
-        raw = read("inventory.verify")
-        same_source = raw["primary"] == inputs["primary"]
-        matches = (
-            inputs["report"]["compatible"] == (not raw["findings"])
-            and inputs["report"]["findings"] == raw["findings"]
+        return read(
+            "inventory.verify",
+            {
+                "primary": inputs["primary"],
+                "report": inputs["report"],
+                "reviewer": job["agent"],
+            },
         )
-        return {
-            "pass": same_source and matches,
-            "source_matches": same_source,
-            "findings": raw["findings"],
-            "method": "fresh sandbox response and isolated contract check",
-            "reviewer": job["agent"],
-        }
     if step == "correct":
         p = inputs["primary"]
         findings = compare(p["contract"], p["sample"])
@@ -248,10 +243,19 @@ def work_once(client, worker):
     claim.raise_for_status()
     job = claim.json()
     if not job:
-        return False
+        tick = client.post("/internal/tick")
+        tick.raise_for_status()
+        if not tick.json()["expanded"]:
+            return False
+        claim = client.post("/internal/claim", json={"worker": worker})
+        claim.raise_for_status()
+        job = claim.json()
+        if not job:
+            return False
     body = {"lease": job["lease"]}
     base = "/internal/tasks/" + job["id"]
     try:
+        attestation = None
         if job["step"] == "draft" and not job["inputs"].get("advice"):
             req = client.post(
                 base + "/requests",
@@ -273,8 +277,16 @@ def work_once(client, worker):
             res.raise_for_status()
             result = res.json()
         else:
-            result = perform(job)
-        res = client.post(base + "/finish", json={**body, "result": result})
+            def read(name, arguments):
+                nonlocal attestation
+                output, attestation = read_tool(name, job, arguments)
+                return output
+
+            result = perform(job, read)
+        completion = {**body, "result": result}
+        if attestation is not None:
+            completion["attestation"] = attestation
+        res = client.post(base + "/finish", json=completion)
         res.raise_for_status()
     except Exception as exc:
         # Never persist provider response bodies, authorization headers or raw web pages as errors.
