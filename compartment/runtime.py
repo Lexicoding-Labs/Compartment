@@ -119,9 +119,7 @@ def sweep(tx):
                 )
     for n in tx.all("memory"):
         if n["body"]["expires"] <= now:
-            tx.sql("DELETE FROM edges WHERE src=? OR dst=?", (n["id"], n["id"]))
-            tx.sql("DELETE FROM nodes WHERE id=?", (n["id"],))
-            tx.audit("clock", "expire.memory", n["id"], {})
+            tx.delete(n["id"], "clock", "expire.memory")
 
 
 def claim(tx, worker, providers=()):

@@ -26,6 +26,11 @@ DDL = [
         action TEXT NOT NULL, subject TEXT NOT NULL, digest TEXT NOT NULL, signature TEXT NOT NULL)""",
 ]
 
+NODE_FIELDS = ("id", "kind", "run", "access", "origin", "created", "body")
+JOURNAL_V2 = "state.v2"
+JOURNAL_NODE = "state.node"
+JOURNAL_EDGE = "state.edge"
+
 
 def uid():
     return str(uuid.uuid4())
@@ -79,6 +84,7 @@ class Store:
                 tx.sql(statement)
             tx.sql("INSERT INTO control_gate VALUES (1) ON CONFLICT DO NOTHING")
             tx.sql("INSERT INTO schema_versions VALUES (1) ON CONFLICT DO NOTHING")
+            tx.upgrade_journal()
 
     @contextmanager
     def transaction(self, *, write=True, migrate=False):
@@ -114,6 +120,17 @@ class Tx:
     def decode(row):
         return {**dict(row), "body": json.loads(row["body"])}
 
+    @staticmethod
+    def node_record(row):
+        row = dict(row)
+        if isinstance(row["body"], str):
+            row["body"] = json.loads(row["body"])
+        return {field: row[field] for field in NODE_FIELDS}
+
+    @staticmethod
+    def edge_record(row):
+        return [row[field] for field in ("src", "dst", "reason")]
+
     def get(self, id, kind=None):
         row = self.sql("SELECT * FROM nodes WHERE id=?", (id,)).fetchone()
         require(
@@ -148,20 +165,31 @@ class Tx:
         reason="contains",
     ):
         id = id or uid()
+        created = time.time()
+        record = {
+            "id": id,
+            "kind": kind,
+            "run": run,
+            "access": access,
+            "origin": origin,
+            "created": created,
+            "body": body,
+        }
         self.sql(
             "INSERT INTO nodes VALUES (?,?,?,?,?,?,?)",
-            (id, kind, run, access, origin, time.time(), canonical(body)),
+            (id, kind, run, access, origin, created, canonical(body)),
         )
         if parent:
             self.link(parent, id, reason)
-        self.audit(origin, "create." + kind, id, body)
+        self.audit(origin, "create." + kind, id, record)
         return id
 
     def change(self, id, actor, **fields):
         node = self.get(id)
         body = {**node["body"], **fields}
         self.sql("UPDATE nodes SET body=? WHERE id=?", (canonical(body), id))
-        self.audit(actor, "update." + node["kind"], id, body)
+        node["body"] = body
+        self.audit(actor, "update." + node["kind"], id, self.node_record(node))
         return body
 
     def link(self, src, dst, reason):
@@ -177,7 +205,23 @@ class Tx:
                 [src, dst, reason],
             )
 
-    def audit(self, actor, action, subject, body):
+    def delete(self, id, actor, action):
+        self.get(id)
+        edges = list(
+            self.sql(
+                "SELECT src,dst,reason FROM edges WHERE src=? OR dst=? "
+                "ORDER BY src,dst,reason",
+                (id, id),
+            )
+        )
+        self.sql("DELETE FROM edges WHERE src=? OR dst=?", (id, id))
+        self.sql("DELETE FROM nodes WHERE id=?", (id,))
+        for edge in edges:
+            record = self.edge_record(edge)
+            self.audit(actor, "lineage.unlink", digest(record), record)
+        self.audit(actor, action, id, {})
+
+    def _append_audit(self, actor, action, subject, body):
         prev = self.sql(
             "SELECT seq,signature FROM journal ORDER BY seq DESC LIMIT 1"
         ).fetchone()
@@ -188,10 +232,47 @@ class Tx:
         ).hexdigest()
         self.sql("INSERT INTO journal VALUES (?,?,?,?,?,?,?)", (*row, sig))
 
-    def verify_journal(self):
+    def upgrade_journal(self):
+        if self.sql(
+            "SELECT 1 FROM journal WHERE action=? LIMIT 1", (JOURNAL_V2,)
+        ).fetchone():
+            self.verify_journal()
+            return
+        if not self.sql("SELECT 1 FROM journal LIMIT 1").fetchone():
+            require(
+                not self.sql("SELECT 1 FROM nodes LIMIT 1").fetchone()
+                and not self.sql("SELECT 1 FROM edges LIMIT 1").fetchone(),
+                "Audit journal missing",
+            )
+            return
+        self.verify_journal(allow_legacy=True)
+        self._append_audit("control", JOURNAL_V2, "store", {"version": 2})
+        for row in self.sql("SELECT * FROM nodes ORDER BY id"):
+            self._append_audit(
+                "control", JOURNAL_NODE, row["id"], self.node_record(row)
+            )
+        for row in self.sql("SELECT src,dst,reason FROM edges ORDER BY src,dst,reason"):
+            record = self.edge_record(row)
+            self._append_audit("control", JOURNAL_EDGE, digest(record), record)
+        self.verify_journal()
+
+    def audit(self, actor, action, subject, body):
+        if not self.sql(
+            "SELECT 1 FROM journal WHERE action=? LIMIT 1", (JOURNAL_V2,)
+        ).fetchone():
+            if self.sql("SELECT 1 FROM journal LIMIT 1").fetchone():
+                self.upgrade_journal()
+            else:
+                self._append_audit(
+                    "control", JOURNAL_V2, "store", {"version": 2}
+                )
+        self._append_audit(actor, action, subject, body)
+
+    def verify_journal(self, *, allow_legacy=False):
         previous = ""
         expected_nodes = {}
         known_edges = set()
+        journal_v2 = False
         for i, r in enumerate(self.sql("SELECT * FROM journal ORDER BY seq"), 1):
             row = [
                 r[k] for k in ("seq", "stamp", "actor", "action", "subject", "digest")
@@ -204,24 +285,64 @@ class Tx:
                 "Audit integrity failure",
             )
             previous = expected
-            if r["action"].startswith(("create.", "update.")):
+            if r["action"] == JOURNAL_V2:
+                require(
+                    not journal_v2
+                    and r["subject"] == "store"
+                    and hmac.compare_digest(r["digest"], digest({"version": 2})),
+                    "Audit format failure",
+                )
+                journal_v2 = True
+                expected_nodes.clear()
+                known_edges.clear()
+            elif r["action"] == JOURNAL_NODE:
+                require(journal_v2, "Audit format failure")
+                expected_nodes[r["subject"]] = r["digest"]
+            elif r["action"] == JOURNAL_EDGE:
+                require(
+                    journal_v2 and hmac.compare_digest(r["subject"], r["digest"]),
+                    "Audit format failure",
+                )
+                known_edges.add(r["subject"])
+            elif r["action"].startswith(("create.", "update.")):
                 expected_nodes[r["subject"]] = r["digest"]
             elif r["action"] in ("delete.memory", "expire.memory"):
                 expected_nodes.pop(r["subject"], None)
             elif r["action"] == "lineage.link":
+                require(
+                    not journal_v2
+                    or hmac.compare_digest(r["subject"], r["digest"]),
+                    "Audit format failure",
+                )
                 known_edges.add(r["subject"])
+            elif r["action"] == "lineage.unlink":
+                require(
+                    journal_v2
+                    and hmac.compare_digest(r["subject"], r["digest"])
+                    and r["subject"] in known_edges,
+                    "Audit format failure",
+                )
+                known_edges.remove(r["subject"])
+        require(journal_v2 or allow_legacy, "Audit journal upgrade required")
         actual = {
-            row["id"]: digest(json.loads(row["body"]))
-            for row in self.sql("SELECT id,body FROM nodes")
+            row["id"]: digest(
+                self.node_record(row) if journal_v2 else json.loads(row["body"])
+            )
+            for row in self.sql("SELECT * FROM nodes")
         }
         require(
             expected_nodes == actual, "Stored record differs from its audit history"
         )
-        for e in self.sql("SELECT src,dst,reason FROM edges"):
-            require(
-                digest([e["src"], e["dst"], e["reason"]]) in known_edges,
-                "Unrecorded lineage edge",
-            )
+        actual_edges = {
+            digest(self.edge_record(row))
+            for row in self.sql("SELECT src,dst,reason FROM edges")
+        }
+        require(
+            known_edges == actual_edges
+            if journal_v2
+            else actual_edges <= known_edges,
+            "Stored lineage differs from its audit history",
+        )
         return previous
 
     def artifact(self, run, task, actor, name, content, access="org"):

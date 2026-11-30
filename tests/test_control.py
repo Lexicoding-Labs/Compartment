@@ -320,6 +320,7 @@ class Harness(unittest.TestCase):
         self.api.delete("/api/v1/memory/" + removable).raise_for_status()
         self.assertFalse(self.api.get(path + "/search?q=removable").json())
         self.assertNotIn(removable, self.api.get(path).text)
+        self.assertTrue(self.api.get("/api/v1/audit/integrity").json()["head"])
 
     def test_schedule_and_meeting_deduplication(self):
         self.assertEqual(
@@ -678,11 +679,52 @@ class Harness(unittest.TestCase):
             ).json()["inbox"]
         )
 
-    def test_record_tamper_is_detected(self):
+    def test_record_and_lineage_tamper_is_detected(self):
+        with self.store.transaction(write=False) as tx:
+            original = dict(
+                tx.sql("SELECT * FROM nodes WHERE id='policy'").fetchone()
+            )
+        changes = {
+            "id": "altered-policy",
+            "kind": "altered-kind",
+            "run": "altered-run",
+            "access": "operator/attacker",
+            "origin": "attacker",
+            "created": original["created"] + 1,
+        }
+        for field, value in changes.items():
+            with self.subTest(field=field), self.store.transaction() as tx:
+                tx.sql(
+                    "UPDATE nodes SET " + field + "=? WHERE id='policy'",
+                    (value,),
+                )
+                with self.assertRaisesRegex(Fault, "differs"):
+                    tx.verify_journal()
+                selector = value if field == "id" else "policy"
+                tx.sql(
+                    "UPDATE nodes SET " + field + "=? WHERE id=?",
+                    (original[field], selector),
+                )
         with self.store.transaction() as tx:
             tx.sql("UPDATE nodes SET body='{}' WHERE id='policy'")
             with self.assertRaisesRegex(Fault, "differs"):
                 tx.verify_journal()
+            tx.sql("UPDATE nodes SET body=? WHERE id='policy'", (original["body"],))
+
+        with self.store.transaction() as tx:
+            edge = tx.sql(
+                "SELECT src,dst,reason FROM edges ORDER BY src,dst,reason LIMIT 1"
+            ).fetchone()
+            tx.sql(
+                "DELETE FROM edges WHERE src=? AND dst=? AND reason=?",
+                (edge["src"], edge["dst"], edge["reason"]),
+            )
+            with self.assertRaisesRegex(Fault, "lineage"):
+                tx.verify_journal()
+            tx.sql(
+                "INSERT INTO edges VALUES (?,?,?)",
+                (edge["src"], edge["dst"], edge["reason"]),
+            )
 
 
 if __name__ == "__main__":
