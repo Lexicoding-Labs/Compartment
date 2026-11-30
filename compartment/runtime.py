@@ -1,3 +1,4 @@
+import hmac
 import json
 import time
 
@@ -17,7 +18,7 @@ from .engine import (
 )
 from .org import TOOLS, capable, holder
 from .probe import compare
-from .store import require, uid
+from .store import canonical, digest, require, uid
 
 
 def assign_peer(
@@ -395,11 +396,96 @@ def leased(tx, tid, lease):
     return t
 
 
-def finish(tx, tid, lease, result):
+def consume_tool_attestation(tx, task, lease, result, attestation, key):
+    body = task["body"]
+    tool = TOOLS[body["step"]]
+    if tool not in ("contract.read", "contract.verify"):
+        return None
+    require(
+        isinstance(key, str) and len(key) >= 24,
+        "Adapter attestation key unavailable",
+        403,
+    )
+    fields = {
+        "grant",
+        "task",
+        "attempt",
+        "lease_sha256",
+        "tool",
+        "version",
+        "adapter",
+        "nonce",
+        "result_sha256",
+        "signature",
+    }
+    require(
+        isinstance(attestation, dict) and set(attestation) == fields,
+        "Adapter attestation required",
+        403,
+    )
+    signature = attestation["signature"]
+    payload = {k: attestation[k] for k in fields if k != "signature"}
+    require(
+        isinstance(signature, str)
+        and hmac.compare_digest(
+            signature,
+            hmac.new(key.encode(), canonical(payload).encode(), "sha256").hexdigest(),
+        ),
+        "Adapter attestation invalid",
+        403,
+    )
+    grants = [
+        item
+        for item in tx.all("tool_access", task["run"])
+        if item["id"] == payload["grant"]
+    ]
+    require(len(grants) == 1, "Adapter grant unavailable", 403)
+    grant = grants[0]
+    granted = grant["body"]
+    spec = tx.get("tool/" + tool, "tool")["body"]
+    expected = {
+        "grant": grant["id"],
+        "task": task["id"],
+        "attempt": body["attempt"],
+        "lease_sha256": digest(lease),
+        "tool": tool,
+        "version": spec["version"],
+        "adapter": spec["adapter"],
+        "nonce": payload["nonce"],
+        "result_sha256": digest(result),
+    }
+    require(payload == expected, "Adapter attestation does not match completion", 403)
+    require(
+        granted.get("status") == "issued"
+        and granted.get("task") == task["id"]
+        and granted.get("attempt") == body["attempt"]
+        and granted.get("lease_sha256") == digest(lease)
+        and granted.get("lease_expiry") == body["lease_until"]
+        and granted.get("tool") == tool
+        and granted.get("version") == spec["version"]
+        and granted.get("adapter") == spec["adapter"]
+        and granted.get("nonce_sha256") == digest(payload["nonce"]),
+        "Adapter grant does not match completion",
+        403,
+    )
+    tx.change(
+        grant["id"],
+        "control",
+        status="consumed",
+        result_sha256=payload["result_sha256"],
+        consumed_at=time.time(),
+    )
+    return grant["id"]
+
+
+def finish(tx, tid, lease, result, attestation=None, attestation_key=None):
     t = leased(tx, tid, lease)
     b = t["body"]
     run, step, actor = t["run"], b["step"], b["owner"]
     require(len(json.dumps(result)) <= 131072, "Result exceeds size limit", 422)
+    grant = consume_tool_attestation(
+        tx, t, lease, result, attestation, attestation_key
+    )
     if step in ("review", "verify"):
         source = artifact_data(tx, by_step(tx, run, "inspect"))
         report = artifact_data(
@@ -407,7 +493,9 @@ def finish(tx, tid, lease, result):
         )
         expected = compare(source["contract"], source["sample"])
         independently_matches = (
-            result.get("source_matches") is True and result.get("findings") == expected
+            result.get("source_matches") is True
+            and result.get("findings") == expected
+            and result.get("reviewer") == actor
         )
         require(independently_matches, "Reviewer must reproduce the primary evidence")
         verdict = (
@@ -457,9 +545,8 @@ def finish(tx, tid, lease, result):
         reason="executed by",
     )
     tx.link(version, artifact, "produced")
-    for acl in tx.all("tool_access", run):
-        if acl["body"].get("task") == tid:
-            tx.link(acl["id"], version, "permitted bounded execution")
+    if grant:
+        tx.link(grant, version, "permitted bounded execution")
     if b.get("reservation"):
         tx.link(b["reservation"], version, "funded model turn")
     if step == "ticket":

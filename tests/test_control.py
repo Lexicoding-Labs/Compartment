@@ -13,7 +13,7 @@ from fastapi.testclient import TestClient
 from compartment import coordination, engine, governance, org, runtime
 from compartment.api import create_app
 from compartment.backup import backup, restore
-from compartment.lab import PRIMARY
+from compartment.lab import PRIMARY, attest
 from compartment.probe import compare
 from compartment.store import Fault, Store
 from compartment.worker import perform
@@ -34,17 +34,25 @@ COLLAB = {
     "token": "d" * 32,
 }
 WORKER = "w" * 32
+ATTESTATION_KEY = "l" * 32
 
 
-def fixture(name):
-    return (
-        PRIMARY
-        if name == "inventory.inspect"
-        else {
-            "primary": PRIMARY,
-            "findings": compare(PRIMARY["contract"], PRIMARY["sample"]),
-        }
+def fixture(name, arguments):
+    if name == "inventory.inspect":
+        return PRIMARY
+    findings = compare(PRIMARY["contract"], PRIMARY["sample"])
+    same_source = arguments["primary"] == PRIMARY
+    report = arguments["report"]
+    matches = (
+        report["compatible"] == (not findings) and report["findings"] == findings
     )
+    return {
+        "pass": same_source and matches,
+        "source_matches": same_source,
+        "findings": findings,
+        "method": "fresh sandbox response and isolated contract check",
+        "reviewer": arguments["reviewer"],
+    }
 
 
 class Harness(unittest.TestCase):
@@ -87,12 +95,26 @@ class Harness(unittest.TestCase):
 
     def complete(self, j):
         prefix = "/internal/tasks/" + j["id"]
-        result = (
-            self.post(prefix + "/dispatch", {"lease": j["lease"]}, True)
-            if j["step"] == "ticket"
-            else perform(j, fixture)
-        )
-        self.post(prefix + "/finish", {"lease": j["lease"], "result": result}, True)
+        proof = None
+        if j["step"] == "ticket":
+            result = self.post(prefix + "/dispatch", {"lease": j["lease"]}, True)
+        else:
+
+            def invoke(name, arguments):
+                nonlocal proof
+                grant = self.post(
+                    "/internal/tool-access",
+                    {"task": j["id"], "lease": j["lease"], "tool": name},
+                )
+                result = fixture(name, arguments)
+                proof = attest(grant, result, ATTESTATION_KEY)
+                return result
+
+            result = perform(j, invoke)
+        completion = {"lease": j["lease"], "result": result}
+        if proof:
+            completion["attestation"] = proof
+        self.post(prefix + "/finish", completion, True)
 
     def drain(self):
         for _ in range(40):
@@ -684,6 +706,99 @@ class Harness(unittest.TestCase):
         self.post("/api/v1/runs/" + self.run + "/intervene", {"command": "resume"})
         self.post("/api/v1/runs/" + self.run + "/intervene", {"command": "checkpoint"})
         self.assertTrue(self.one("checkpoint"))
+
+    def test_adapter_finish_requires_exact_attestation(self):
+        self.complete(self.claim())
+        job = self.claim()
+        self.assertEqual(job["step"], "inspect")
+        path = "/internal/tasks/" + job["id"] + "/finish"
+        result = fixture("inventory.inspect", {})
+        completion = {"lease": job["lease"], "result": result}
+        self.assertEqual(
+            self.api.post(path, json=completion, headers=self.worker).status_code, 403
+        )
+        grant = self.post(
+            "/internal/tool-access",
+            {
+                "task": job["id"],
+                "lease": job["lease"],
+                "tool": "inventory.inspect",
+            },
+        )
+        proof = attest(grant, result, ATTESTATION_KEY)
+        tampered = {
+            **result,
+            "sample": {**result["sample"], "available": 7},
+        }
+        self.assertEqual(
+            self.api.post(
+                path,
+                json={**completion, "result": tampered, "attestation": proof},
+                headers=self.worker,
+            ).status_code,
+            403,
+        )
+        bad_signature = {**proof, "signature": "0" * 64}
+        self.assertEqual(
+            self.api.post(
+                path,
+                json={**completion, "attestation": bad_signature},
+                headers=self.worker,
+            ).status_code,
+            403,
+        )
+        self.post(path, {**completion, "attestation": proof}, True)
+        with self.store.transaction(write=False) as tx:
+            self.assertEqual(tx.get(grant["grant"])["body"]["status"], "consumed")
+
+    def test_adapter_attestation_is_bound_to_lease_attempt(self):
+        self.complete(self.claim())
+        first = self.claim()
+        result = fixture("inventory.inspect", {})
+        grant = self.post(
+            "/internal/tool-access",
+            {
+                "task": first["id"],
+                "lease": first["lease"],
+                "tool": "inventory.inspect",
+            },
+        )
+        stale = attest(grant, result, ATTESTATION_KEY)
+        with self.store.transaction() as tx:
+            tx.change(first["id"], "test-clock", lease_until=0)
+        second = self.claim()
+        self.assertEqual(second["id"], first["id"])
+        self.assertNotEqual(second["lease"], first["lease"])
+        path = "/internal/tasks/" + second["id"] + "/finish"
+        self.assertEqual(
+            self.api.post(
+                path,
+                json={
+                    "lease": second["lease"],
+                    "result": result,
+                    "attestation": stale,
+                },
+                headers=self.worker,
+            ).status_code,
+            403,
+        )
+        current = self.post(
+            "/internal/tool-access",
+            {
+                "task": second["id"],
+                "lease": second["lease"],
+                "tool": "inventory.inspect",
+            },
+        )
+        self.post(
+            path,
+            {
+                "lease": second["lease"],
+                "result": result,
+                "attestation": attest(current, result, ATTESTATION_KEY),
+            },
+            True,
+        )
 
     def test_time_limited_acting_identity_has_own_permissions(self):
         with self.store.transaction() as tx:

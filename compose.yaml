@@ -29,6 +29,7 @@ services:
       DATABASE_URL: postgresql://compartment:${POSTGRES_PASSWORD}@db/compartment
       ARTIFACT_DIR: /data/artifacts
       AUDIT_KEY: ${AUDIT_KEY:?Run ops/configure.py}
+      LAB_ATTESTATION_KEY: ${LAB_ATTESTATION_KEY:?Run ops/configure.py}
       OPERATOR_TOKEN: ${OPERATOR_TOKEN:?Run ops/configure.py}
       WORKER_TOKEN: ${WORKER_TOKEN:?Run ops/configure.py}
       TICKET_TOKEN: ${TICKET_TOKEN:?Run ops/configure.py}
@@ -62,6 +63,7 @@ services:
     image: compartment-inventory:0.2.0
     environment:
       CONTROL_URL: http://control:8080
+      LAB_ATTESTATION_KEY: ${LAB_ATTESTATION_KEY:?Run ops/configure.py}
       CONTAINER_BROWSER: "1"
       HOME: /tmp
     networks: [fixture,introspection]
