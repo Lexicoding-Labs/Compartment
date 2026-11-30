@@ -50,7 +50,15 @@ class Harness(unittest.TestCase):
 
         def adapter(method, key, params):
             if method == "PUT":
-                self.tickets.setdefault(key, {"id": key, "status": "open"})
+                self.tickets.setdefault(
+                    key,
+                    {
+                        "id": key,
+                        "status": "open",
+                        "target": "sandbox/integration-tickets",
+                        "parameters": params,
+                    },
+                )
             return self.tickets.get(key)
 
         self.api = TestClient(
@@ -247,11 +255,17 @@ class Harness(unittest.TestCase):
     def test_crashes_before_and_after_effect(self):
         self.drain()
         tid = self.authorize()
+        action = self.one("task", "ticket")["body"]["action"]
         for after in (False, True):
             self.claim()
             if after:
                 # Adapter committed just before the control process lost its transaction.
-                self.tickets[tid] = {"id": tid, "status": "open"}
+                self.tickets[tid] = {
+                    "id": tid,
+                    "status": "open",
+                    "target": action["target"],
+                    "parameters": action["parameters"],
+                }
             with self.store.transaction() as tx:
                 tx.change(tid, "clock", lease_until=0)
             self.assertIsNone(self.claim())
@@ -266,6 +280,78 @@ class Harness(unittest.TestCase):
                     self.one("task", "ticket")["body"]["action"],
                 )
         self.assertEqual(self.detail()["run"]["body"]["status"], "awaiting acceptance")
+
+    def test_dispatch_requires_receipt_for_prepared_intent(self):
+        self.drain()
+        tid = self.authorize()
+        action = self.one("task", "ticket")["body"]["action"]
+        job = self.claim()
+        matching = {
+            "id": tid,
+            "status": "open",
+            "target": action["target"],
+            "parameters": action["parameters"],
+        }
+        self.tickets[tid] = {
+            **matching,
+            "parameters": {**action["parameters"], "title": "unapproved"},
+        }
+        path = "/internal/tasks/" + tid + "/dispatch"
+        res = self.api.post(path, json={"lease": job["lease"]}, headers=self.worker)
+        self.assertEqual(res.status_code, 409)
+        self.assertEqual(self.one("intent")["body"]["status"], "prepared")
+        self.tickets[tid] = matching
+        res = self.api.post(path, json={"lease": job["lease"]}, headers=self.worker)
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(res.json(), matching)
+        self.assertEqual(self.one("intent")["body"]["status"], "confirmed")
+
+    def test_reconcile_requires_receipt_for_prepared_intent(self):
+        self.drain()
+        tid = self.authorize()
+        action = self.one("task", "ticket")["body"]["action"]
+        self.claim()
+        with self.store.transaction() as tx:
+            tx.change(tid, "clock", lease_until=0)
+        self.assertIsNone(self.claim())
+        matching = {
+            "id": tid,
+            "status": "open",
+            "target": action["target"],
+            "parameters": action["parameters"],
+        }
+        mismatches = [
+            ({**matching, "id": "another-task"}, 409),
+            ({**matching, "target": "another-project"}, 409),
+            (
+                {
+                    **matching,
+                    "parameters": {**action["parameters"], "title": "unapproved"},
+                },
+                409,
+            ),
+            (
+                {
+                    key: value
+                    for key, value in matching.items()
+                    if key != "parameters"
+                },
+                422,
+            ),
+            ({}, 422),
+        ]
+        for receipt, status in mismatches:
+            with self.subTest(receipt=receipt):
+                self.tickets[tid] = receipt
+                res = self.api.post("/api/v1/tasks/" + tid + "/reconcile", json={})
+                self.assertEqual(res.status_code, status)
+                self.assertEqual(self.one("task", "ticket")["body"]["state"], "blocked")
+                self.assertEqual(self.one("intent")["body"]["status"], "prepared")
+        self.tickets[tid] = matching
+        self.assertTrue(
+            self.post("/api/v1/tasks/" + tid + "/reconcile", {})["found"]
+        )
+        self.assertEqual(self.one("task", "ticket")["body"]["state"], "completed")
 
     def test_visibility_and_retention(self):
         path = "/api/v1/runs/" + self.run

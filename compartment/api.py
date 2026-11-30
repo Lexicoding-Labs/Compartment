@@ -15,6 +15,7 @@ from pydantic import BaseModel, Field
 
 from . import chat, coordination, engine, org, runtime
 from . import governance as gov
+from .contracts import validate_ticket_receipt
 from .store import Fault, Store, require
 
 
@@ -640,10 +641,16 @@ def create_app(
             )
             n = tx.get(t["body"]["intent"], "intent")
             if n["body"]["status"] == "confirmed":
-                return n["body"]["receipt"]
+                return validate_ticket_receipt(
+                    n["body"]["receipt"], tid, n["body"]["action"]
+                )
             require(n["body"]["status"] == "prepared", "Review intent before retry")
             # The transaction gate fences policy edits and cancellation during the bounded call.
-            receipt = effect("PUT", tid, n["body"]["action"]["parameters"])
+            receipt = validate_ticket_receipt(
+                effect("PUT", tid, n["body"]["action"]["parameters"]),
+                tid,
+                n["body"]["action"],
+            )
             tx.change(n["id"], "adapter", status="confirmed", receipt=receipt)
             return receipt
 
@@ -653,8 +660,12 @@ def create_app(
             t = check(tx, who, tid, "task")
             b = t["body"]
             require(b["state"] == "blocked" and b.get("intent"), "No uncertain intent")
+            intent = tx.get(b["intent"], "intent")
             receipt = effect("GET", tid)
-            if receipt:
+            if receipt is not None:
+                receipt = validate_ticket_receipt(
+                    receipt, tid, intent["body"]["action"]
+                )
                 tx.change(b["intent"], who["name"], status="confirmed", receipt=receipt)
                 aid = tx.artifact(
                     t["run"], tid, who["name"], "reconciled receipt", receipt
@@ -687,7 +698,7 @@ def create_app(
                     )
             if tx.get(t["run"])["body"]["status"] == "active":
                 engine.close_ready(tx, t["run"])
-            return {"found": bool(receipt)}
+            return {"found": receipt is not None}
 
     resources = {
         "atlas": "atlas_case",
