@@ -16,6 +16,7 @@ def configure():
             "WORKER_TOKEN",
             "TICKET_TOKEN",
             "AUDIT_KEY",
+            "LAB_ATTESTATION_KEY",
         ):
             stream.write(name + "=" + secrets.token_hex(32) + "\n")
         stream.write("COMPARTMENT_BIND=127.0.0.1\nCOMPARTMENT_PORT=8080\n")

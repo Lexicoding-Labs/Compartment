@@ -13,6 +13,8 @@ docker compose up --build -d --wait
 
 Open **Compartment.app** on the Mac and connect to `http://127.0.0.1:8080`, or use the browser console at [localhost:8080](http://localhost:8080). Sign in with the value of `OPERATOR_TOKEN` in the generated owner-readable `.env`. The configuration command refuses to overwrite existing credentials. PostgreSQL, artifacts, and sandbox tickets use named volumes. `docker compose stop` stops services and preserves state.
 
+When upgrading an existing `.env`, add an independent random `LAB_ATTESTATION_KEY` of at least 24 characters before rebuilding. Do not reuse a worker or operator credential.
+
 Choose **New audit → Start audit**. The Planning Director allocates scoped work. A Research Specialist inspects Inventory v2 in a browser. An Execution Specialist asks a different Research Specialist for advice. Representatives discuss ticket timing and bring in the Quality Director. Pushback quotes the incompatible requirements while the read-only work continues.
 
 Open **Meetings** to inspect attributed positions, dissent, and the follow-up assignment. Choose whether to request a ticket or omit it. Choosing a ticket exposes a separate approval for its exact target and parameters. In **Evidence**, compare the original report, rejected review, corrected report, and final verification. The sampled response returns a string for the integer field `available`. Accept the reviewed audit and download its evidence archive.

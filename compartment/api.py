@@ -15,7 +15,7 @@ from pydantic import BaseModel, Field
 
 from . import chat, coordination, engine, org, runtime
 from . import governance as gov
-from .store import Fault, Store, require
+from .store import Fault, Store, digest, require
 
 
 class Rule(BaseModel):
@@ -60,6 +60,7 @@ class Lease(BaseModel):
 
 class Result(Lease):
     result: dict
+    attestation: dict | None = None
 
 
 class Failure(Lease):
@@ -125,11 +126,16 @@ class Appointment(BaseModel):
 
 
 def create_app(
-    store=None, accounts=None, worker_key=None, providers=None, adapter=None
+    store=None,
+    accounts=None,
+    worker_key=None,
+    providers=None,
+    adapter=None,
+    attestation_key=None,
 ):
     @asynccontextmanager
     async def lifespan(app):
-        nonlocal store, accounts, worker_key, providers
+        nonlocal store, accounts, worker_key, providers, attestation_key
         if store is None:
             store = Store(
                 os.environ["DATABASE_URL"],
@@ -147,7 +153,8 @@ def create_app(
                 }
             ]
         worker_key = worker_key or os.environ["WORKER_TOKEN"]
-        keys = [a["token"] for a in accounts] + [worker_key]
+        attestation_key = attestation_key or os.environ["LAB_ATTESTATION_KEY"]
+        keys = [a["token"] for a in accounts] + [worker_key, attestation_key]
         require(
             all(len(k) >= 24 for k in keys) and len(keys) == len(set(keys)),
             "Use distinct credentials of at least 24 characters",
@@ -564,21 +571,36 @@ def create_app(
             require(
                 len(recent) < spec["calls_per_minute"], "Tool rate limit reached", 429
             )
-            tx.add(
+            nonce = secrets.token_urlsafe(32)
+            grant = tx.add(
                 "tool_access",
                 {
                     "task": t["id"],
+                    "attempt": b["attempt"],
+                    "lease_sha256": digest(data["lease"]),
                     "tool": tool,
                     "version": spec["version"],
                     "adapter": spec["adapter"],
+                    "nonce_sha256": digest(nonce),
                     "lease_expiry": b["lease_until"],
+                    "status": "issued",
                 },
                 run=t["run"],
                 parent=t["id"],
                 origin=b["owner"],
                 reason="authorized tool invocation",
             )
-            return {"granted": True}
+            return {
+                "granted": True,
+                "grant": grant,
+                "task": t["id"],
+                "attempt": b["attempt"],
+                "lease_sha256": digest(data["lease"]),
+                "tool": tool,
+                "version": spec["version"],
+                "adapter": spec["adapter"],
+                "nonce": nonce,
+            }
 
     @app.post("/internal/claim", dependencies=[Depends(internal)])
     def claim(body: Worker):
@@ -620,7 +642,14 @@ def create_app(
     @app.post("/internal/tasks/{tid}/finish", dependencies=[Depends(internal)])
     def finish(tid: str, body: Result):
         with store.transaction() as tx:
-            runtime.finish(tx, tid, body.lease, body.result)
+            runtime.finish(
+                tx,
+                tid,
+                body.lease,
+                body.result,
+                body.attestation,
+                attestation_key,
+            )
         return {"ok": True}
 
     @app.post("/internal/tasks/{tid}/fail", dependencies=[Depends(internal)])

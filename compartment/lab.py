@@ -1,6 +1,7 @@
 """Controlled integration target. No operator, provider or database credentials."""
 
 import html
+import hmac
 import json
 import os
 import subprocess
@@ -14,9 +15,33 @@ from fastapi import FastAPI, Header, HTTPException
 from fastapi.responses import HTMLResponse
 
 from .engine import PLAYBOOK
+from .store import canonical, digest
 
 app = FastAPI(title="Compartment integration sandbox", docs_url=None)
 PRIMARY = {k: PLAYBOOK[k] for k in ("contract", "sample")}
+
+
+def attest(grant, result, key):
+    payload = {
+        name: grant[name]
+        for name in (
+            "grant",
+            "task",
+            "attempt",
+            "lease_sha256",
+            "tool",
+            "version",
+            "adapter",
+            "nonce",
+        )
+    }
+    payload["result_sha256"] = digest(result)
+    return {
+        **payload,
+        "signature": hmac.new(
+            key.encode(), canonical(payload).encode(), "sha256"
+        ).hexdigest(),
+    }
 
 
 @app.get("/health")
@@ -109,11 +134,24 @@ def mcp(
                 {
                     "name": n,
                     "description": d,
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {},
-                        "additionalProperties": False,
-                    },
+                    "inputSchema": (
+                        {
+                            "type": "object",
+                            "properties": {
+                                "primary": {"type": "object"},
+                                "report": {"type": "object"},
+                                "reviewer": {"type": "string"},
+                            },
+                            "required": ["primary", "report", "reviewer"],
+                            "additionalProperties": False,
+                        }
+                        if n == "inventory.verify"
+                        else {
+                            "type": "object",
+                            "properties": {},
+                            "additionalProperties": False,
+                        }
+                    ),
                 }
                 for n, d in [
                     ("inventory.inspect", "Read the authorized browser fixture"),
@@ -124,8 +162,21 @@ def mcp(
                 ]
             ]
         }
-    elif method == "tools/call" and not body.get("params", {}).get("arguments"):
-        name = body.get("params", {}).get("name")
+    elif method == "tools/call":
+        params = body.get("params", {})
+        name = params.get("name")
+        arguments = params.get("arguments")
+        valid_arguments = arguments == {} if name == "inventory.inspect" else (
+            name == "inventory.verify"
+            and isinstance(arguments, dict)
+            and set(arguments) == {"primary", "report", "reviewer"}
+            and isinstance(arguments["primary"], dict)
+            and isinstance(arguments["report"], dict)
+            and isinstance(arguments["reviewer"], str)
+            and bool(arguments["reviewer"])
+        )
+        if not valid_arguments:
+            raise HTTPException(400, "Invalid tool arguments")
         decision = httpx.post(
             os.environ["CONTROL_URL"] + "/internal/tool-access",
             json={
@@ -140,7 +191,7 @@ def mcp(
             raise HTTPException(403, "Execution capability denied")
         if name == "inventory.inspect":
             output = inspect_browser()
-        elif name == "inventory.verify":
+        else:
             proc = subprocess.run(
                 [sys.executable, "-I", str(Path(__file__).with_name("probe.py"))],
                 input=json.dumps(PRIMARY),
@@ -151,12 +202,26 @@ def mcp(
                 env={"PATH": "/usr/bin:/bin"},
                 cwd=tempfile.gettempdir(),
             )
-            output = {"primary": PRIMARY, "findings": json.loads(proc.stdout)}
-        else:
-            raise HTTPException(400, "Unregistered tool")
+            findings = json.loads(proc.stdout)
+            same_source = arguments["primary"] == PRIMARY
+            report = arguments["report"]
+            matches = (
+                report.get("compatible") == (not findings)
+                and report.get("findings") == findings
+            )
+            output = {
+                "pass": same_source and matches,
+                "source_matches": same_source,
+                "findings": findings,
+                "method": "fresh sandbox response and isolated contract check",
+                "reviewer": arguments["reviewer"],
+            }
         result = {
             "content": [{"type": "text", "text": json.dumps(output)}],
             "isError": False,
+            "attestation": attest(
+                decision.json(), output, os.environ["LAB_ATTESTATION_KEY"]
+            ),
         }
     else:
         return {
