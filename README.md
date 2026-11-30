@@ -76,6 +76,22 @@ docker compose exec -T control python -m compartment.backup backup /backup/relea
 docker compose cp control:/backup/release.zip ./release.zip
 ```
 
+Before the first upgrade from a release whose audit journal predates complete-record
+authentication, stop the control service and reconcile the live database against the
+expected node metadata and lineage. Then either create a read-only signed baseline backup:
+
+```sh
+docker compose run --rm --no-deps control python -m compartment.backup backup /backup/pre-v2.zip --adopt-legacy
+```
+
+Restore that archive into a fresh database with the procedure below; creating it does not
+silently upgrade the source database. Alternatively, perform one deliberate live adoption with
+`COMPARTMENT_ADOPT_LEGACY_AUDIT=1 docker compose up -d --wait`. Remove that setting after
+the successful start. Both paths preserve the legacy HMAC, body, and surviving-lineage
+checks before recording the current complete state. They cannot prove that legacy metadata
+or lineage deleted before adoption was authentic; the v2 journal records that limitation.
+Without one of these explicit choices, startup and backup reject a populated legacy store.
+
 For restoration, use a **fresh Compose project** with empty database and artifact volumes. Preserve the source deployment’s `AUDIT_KEY` through your secret-management process. Put the archive in the new project directory. The restore command validates the snapshot signature, audit chain, schema version and content digests and refuses a populated target.
 
 ```sh
@@ -103,6 +119,16 @@ python3 -m venv .venv
 npm --prefix web ci
 npm --prefix web run build
 .venv/bin/python -m compartment.evaluate --endpoint http://127.0.0.1:11434/v1 --model qwen3:4b-instruct --output evaluation.json
+```
+
+The journal and backup database regressions run independently of the model, browser, and
+services. SQLite is the default; the optional PostgreSQL DSN must name a disposable database
+whose test role can create and drop schemas.
+
+```sh
+.venv/bin/python -m unittest tests.test_control.JournalHarness -v
+COMPARTMENT_TEST_POSTGRES_DSN='postgresql://test-user:password@localhost/test-db' \
+  .venv/bin/python -m unittest tests.test_control.PostgresJournalHarness -v
 ```
 
 Promote a version to a local portable playbook package with a passing matching evaluation, an accepted evidence bundle, and an explicit operator invocation.

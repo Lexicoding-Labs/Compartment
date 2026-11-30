@@ -223,7 +223,12 @@ def create_app(
                 and p.get("name"),
                 "Invalid model route",
             )
-        store.initialize()
+        legacy_adoption = os.environ.get("COMPARTMENT_ADOPT_LEGACY_AUDIT", "0")
+        require(
+            legacy_adoption in ("0", "1"),
+            "COMPARTMENT_ADOPT_LEGACY_AUDIT must be 0 or 1",
+        )
+        store.initialize(adopt_legacy=legacy_adoption == "1")
         with store.transaction() as tx:
             org.seed(tx)
         yield

@@ -31,6 +31,14 @@ NODE_FIELDS = ("id", "kind", "run", "access", "origin", "created", "body")
 JOURNAL_V2 = "state.v2"
 JOURNAL_NODE = "state.node"
 JOURNAL_EDGE = "state.edge"
+LEGACY_LIMITATION = (
+    "The legacy journal authenticated node bodies and surviving lineage only; "
+    "this baseline does not prove earlier metadata or deleted lineage."
+)
+LEGACY_ADOPTION_REQUIRED = (
+    "Legacy audit journal requires explicit adoption after reconciliation; set "
+    "COMPARTMENT_ADOPT_LEGACY_AUDIT=1 for one startup or restore a signed backup"
+)
 
 
 def uid():
@@ -79,12 +87,18 @@ class Store:
         db.execute("PRAGMA foreign_keys=ON")
         return db
 
-    def initialize(self):
+    def initialize(self, *, adopt_legacy=False):
         with self.transaction(migrate=True) as tx:
             for statement in DDL:
                 tx.sql(statement)
             tx.sql("INSERT INTO control_gate VALUES (1) ON CONFLICT DO NOTHING")
             tx.sql("INSERT INTO schema_versions VALUES (1) ON CONFLICT DO NOTHING")
+            version = tx.journal_version()
+            if version == 1:
+                require(adopt_legacy, LEGACY_ADOPTION_REQUIRED)
+                tx.adopt_legacy("operator-live", "explicit startup opt-in")
+            else:
+                tx.verify_journal()
             tx.upgrade_journal()
 
     @contextmanager
@@ -132,6 +146,18 @@ class Tx:
     def edge_record(row):
         return [row[field] for field in ("src", "dst", "reason")]
 
+    def table_exists(self, name):
+        if self.store.pg:
+            return (
+                self.sql("SELECT to_regclass(?) AS name", (name,)).fetchone()["name"]
+                is not None
+            )
+        return bool(
+            self.sql(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)
+            ).fetchone()
+        )
+
     def get(self, id, kind=None):
         row = self.sql("SELECT * FROM nodes WHERE id=?", (id,)).fetchone()
         require(
@@ -139,6 +165,13 @@ class Tx:
         )
         return self.decode(row)
 
+    def _locked_node(self, id):
+        suffix = " FOR UPDATE" if self.store.pg else ""
+        row = self.sql("SELECT * FROM nodes WHERE id=?" + suffix, (id,)).fetchone()
+        require(row, "Record unavailable", 404)
+        return row
+
+    def all(self, kind=None, run=None):
     def all(self, kind=None, run=None, limit=None):
         filters, args = [], []
         for name, val in (("kind", kind), ("run", run)):
@@ -167,6 +200,7 @@ class Tx:
         parent=None,
         reason="contains",
     ):
+        self._require_current_journal()
         id = id or uid()
         created = time.time()
         record = {
@@ -182,26 +216,33 @@ class Tx:
             "INSERT INTO nodes VALUES (?,?,?,?,?,?,?)",
             (id, kind, run, access, origin, created, canonical(body)),
         )
+        self._append_audit(origin, "create." + kind, id, record)
         if parent:
             self.link(parent, id, reason)
         self.audit(origin, "create." + kind, id, record)
         return id
 
     def change(self, id, actor, **fields):
-        node = self.get(id)
+        row = self._locked_node(id)
+        self.verify_journal()
+        node = self.decode(row)
         body = {**node["body"], **fields}
         self.sql("UPDATE nodes SET body=? WHERE id=?", (canonical(body), id))
         node["body"] = body
+        self._append_audit(
+            actor, "update." + node["kind"], id, self.node_record(node)
+        )
         self.audit(actor, "update." + node["kind"], id, self.node_record(node))
         return body
 
     def link(self, src, dst, reason):
+        self._require_current_journal()
         inserted = self.sql(
             "INSERT INTO edges VALUES (?,?,?) ON CONFLICT DO NOTHING",
             (src, dst, reason),
         )
         if inserted.rowcount:
-            self.audit(
+            self._append_audit(
                 "control",
                 "lineage.link",
                 digest([src, dst, reason]),
@@ -209,6 +250,17 @@ class Tx:
             )
 
     def delete(self, id, actor, action):
+        require(action in ("delete.memory", "expire.memory"), "Invalid delete action")
+        self._locked_node(id)
+        suffix = " FOR UPDATE" if self.store.pg else ""
+        edges = list(
+            self.sql(
+                "SELECT src,dst,reason FROM edges WHERE src=? OR dst=? "
+                "ORDER BY src,dst,reason" + suffix,
+                (id, id),
+            )
+        )
+        self.verify_journal()
         self.get(id)
         edges = list(
             self.sql(
@@ -221,6 +273,8 @@ class Tx:
         self.sql("DELETE FROM nodes WHERE id=?", (id,))
         for edge in edges:
             record = self.edge_record(edge)
+            self._append_audit(actor, "lineage.unlink", digest(record), record)
+        self._append_audit(actor, action, id, {})
             self.audit(actor, "lineage.unlink", digest(record), record)
         self.audit(actor, action, id, {})
 
@@ -247,6 +301,16 @@ class Tx:
                 and not self.sql("SELECT 1 FROM edges LIMIT 1").fetchone(),
                 "Audit journal missing",
             )
+            self._start_journal(self._baseline("new-store"))
+
+    def adopt_legacy(self, source, reference):
+        require(source in ("operator-live", "signed-snapshot"), "Invalid baseline")
+        version = self.journal_version()
+        if version == 2:
+            return self.verify_journal()
+        require(version == 1, "Legacy audit journal unavailable")
+        legacy_head = self.verify_legacy_journal()
+        self._start_journal(self._baseline(source, reference, legacy_head))
             return
         self.verify_journal(allow_legacy=True)
         self._append_audit("control", JOURNAL_V2, "store", {"version": 2})
@@ -257,26 +321,19 @@ class Tx:
         for row in self.sql("SELECT src,dst,reason FROM edges ORDER BY src,dst,reason"):
             record = self.edge_record(row)
             self._append_audit("control", JOURNAL_EDGE, digest(record), record)
-        self.verify_journal()
+        return self.verify_journal()
 
     def audit(self, actor, action, subject, body):
-        if not self.sql(
-            "SELECT 1 FROM journal WHERE action=? LIMIT 1", (JOURNAL_V2,)
-        ).fetchone():
-            if self.sql("SELECT 1 FROM journal LIMIT 1").fetchone():
-                self.upgrade_journal()
-            else:
-                self._append_audit(
-                    "control", JOURNAL_V2, "store", {"version": 2}
-                )
+        self._require_current_journal()
         self._append_audit(actor, action, subject, body)
 
-    def verify_journal(self, *, allow_legacy=False):
+    def _verify_journal(self, *, allow_legacy=False):
         previous = ""
         expected_nodes = {}
         known_edges = set()
         journal_v2 = False
         for i, r in enumerate(self.sql("SELECT * FROM journal ORDER BY seq"), 1):
+            prior = previous
             row = [
                 r[k] for k in ("seq", "stamp", "actor", "action", "subject", "digest")
             ]
@@ -289,6 +346,30 @@ class Tx:
             )
             previous = expected
             if r["action"] == JOURNAL_V2:
+                try:
+                    baseline = json.loads(r["subject"])
+                except (TypeError, ValueError):
+                    baseline = None
+                valid_baseline = (
+                    baseline == self._baseline("new-store") and not prior
+                ) or (
+                    isinstance(baseline, dict)
+                    and baseline.get("source")
+                    in ("operator-live", "signed-snapshot")
+                    and baseline.get("version") == 2
+                    and baseline.get("limitation") == LEGACY_LIMITATION
+                    and isinstance(baseline.get("legacy_head"), str)
+                    and bool(baseline["legacy_head"])
+                    and hmac.compare_digest(baseline["legacy_head"], prior)
+                    and isinstance(baseline.get("reference"), str)
+                    and bool(baseline["reference"])
+                    and set(baseline)
+                    == {"source", "version", "legacy_head", "limitation", "reference"}
+                )
+                require(
+                    not journal_v2
+                    and valid_baseline
+                    and hmac.compare_digest(r["digest"], digest(baseline)),
                 require(
                     not journal_v2
                     and r["subject"] == "store"
@@ -326,6 +407,8 @@ class Tx:
                     "Audit format failure",
                 )
                 known_edges.remove(r["subject"])
+            elif r["action"].startswith("state."):
+                require(False, "Audit format failure")
         require(journal_v2 or allow_legacy, "Audit journal upgrade required")
         actual = {
             row["id"]: digest(
@@ -340,12 +423,25 @@ class Tx:
             digest(self.edge_record(row))
             for row in self.sql("SELECT src,dst,reason FROM edges")
         }
+        if not previous:
+            require(not actual and not actual_edges, "Audit journal missing")
+            return "", 0
+        require(journal_v2 or allow_legacy, LEGACY_ADOPTION_REQUIRED)
         require(
             known_edges == actual_edges
             if journal_v2
             else actual_edges <= known_edges,
             "Stored lineage differs from its audit history",
         )
+        return previous, 2 if journal_v2 else 1
+
+    def verify_journal(self):
+        return self._verify_journal()[0]
+
+    def verify_legacy_journal(self):
+        head, version = self._verify_journal(allow_legacy=True)
+        require(version == 1, "Legacy audit journal unavailable")
+        return head
         return previous
 
     def artifact(self, run, task, actor, name, content, access="org"):

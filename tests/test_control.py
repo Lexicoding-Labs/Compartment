@@ -1,9 +1,12 @@
 import concurrent.futures
+import hmac
 import io
 import json
+import os
 import tempfile
 import time
 import unittest
+import uuid
 import zipfile
 from pathlib import Path
 from unittest.mock import patch
@@ -15,7 +18,7 @@ from compartment.api import create_app
 from compartment.backup import backup, restore
 from compartment.lab import PRIMARY, attest
 from compartment.probe import compare
-from compartment.store import Fault, Store
+from compartment.store import Fault, Store, canonical
 from compartment.worker import perform
 
 ADMIN = {
@@ -53,6 +56,280 @@ def fixture(name, arguments):
         "method": "fresh sandbox response and isolated contract check",
         "reviewer": arguments["reviewer"],
     }
+
+
+class _PostgresSchemaStore(Store):
+    def __init__(self, url, artifacts, key, schema):
+        super().__init__(url, artifacts, key)
+        self.schema = schema
+
+    def connect(self):
+        from psycopg import sql
+
+        db = super().connect()
+        db.autocommit = True
+        db.execute(
+            sql.SQL("SET search_path TO {}").format(sql.Identifier(self.schema))
+        )
+        db.autocommit = False
+        return db
+
+
+class _JournalCases:
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+
+    def legacy_store(self, name="legacy"):
+        store = self.store(name)
+        store.initialize()
+        body = {"claim": "legacy state"}
+        with store.transaction() as tx:
+            tx.sql(
+                "INSERT INTO nodes VALUES (?,?,?,?,?,?,?)",
+                ("legacy", "memory", "", "org", "operator", 1.0, canonical(body)),
+            )
+            tx._append_audit("operator", "create.memory", "legacy", body)
+        return store
+
+    @staticmethod
+    def rewrite_snapshot(source, target, key, mutate):
+        with zipfile.ZipFile(source) as old:
+            data = json.loads(old.read("snapshot.json"))
+            mutate(data)
+            raw = canonical(data).encode()
+            files = {
+                name: old.read(name)
+                for name in old.namelist()
+                if name not in ("snapshot.json", "signature")
+            }
+        with zipfile.ZipFile(target, "x", zipfile.ZIP_DEFLATED) as new:
+            new.writestr("snapshot.json", raw)
+            new.writestr("signature", hmac.new(key, raw, "sha256").hexdigest())
+            for name, content in files.items():
+                new.writestr(name, content)
+
+    @staticmethod
+    def remove_v2_marker(data):
+        data["tables"]["journal"] = [
+            row for row in data["tables"]["journal"] if row["action"] != "state.v2"
+        ]
+
+    def test_change_authenticates_existing_record_before_update(self):
+        store = self.store("change")
+        store.initialize()
+        with store.transaction() as tx:
+            tx.add("memory", {"value": 1}, id="record")
+            self.assertEqual(tx.change("record", "operator", value=2)["value"], 2)
+            journal_rows = tx.sql("SELECT COUNT(*) AS n FROM journal").fetchone()["n"]
+
+        with store.transaction() as tx:
+            tx.sql("UPDATE nodes SET access='operator/attacker' WHERE id='record'")
+
+        with self.assertRaisesRegex(Fault, "differs"):
+            with store.transaction() as tx:
+                tx.change("record", "operator", value=3)
+
+        with store.transaction(write=False) as tx:
+            row = tx.sql("SELECT * FROM nodes WHERE id='record'").fetchone()
+            self.assertEqual(json.loads(row["body"]), {"value": 2})
+            self.assertEqual(row["access"], "operator/attacker")
+            self.assertEqual(
+                tx.sql("SELECT COUNT(*) AS n FROM journal").fetchone()["n"],
+                journal_rows,
+            )
+
+    def test_legacy_adoption_is_explicit_validated_and_idempotent(self):
+        store = self.legacy_store()
+        with self.assertRaisesRegex(Fault, "explicit adoption"):
+            store.initialize()
+        with store.transaction(write=False) as tx:
+            self.assertEqual(tx.journal_version(), 1)
+
+        store.initialize(adopt_legacy=True)
+        store.initialize(adopt_legacy=True)
+        with store.transaction(write=False) as tx:
+            self.assertTrue(tx.verify_journal())
+            self.assertEqual(
+                tx.sql("SELECT COUNT(*) AS n FROM journal WHERE action='state.v2'")
+                .fetchone()["n"],
+                1,
+            )
+            marker = tx.sql(
+                "SELECT seq,subject FROM journal WHERE action='state.v2'"
+            ).fetchone()
+            baseline = json.loads(marker["subject"])
+            self.assertEqual(baseline["source"], "operator-live")
+            self.assertIn("does not prove earlier", baseline["limitation"])
+            self.assertEqual(
+                baseline["legacy_head"],
+                tx.sql(
+                    "SELECT signature FROM journal WHERE seq=?",
+                    (marker["seq"] - 1,),
+                )
+                .fetchone()["signature"],
+            )
+
+        invalid = self.legacy_store("invalid")
+        with invalid.transaction() as tx:
+            tx.sql("UPDATE nodes SET body='{}' WHERE id='legacy'")
+        with self.assertRaisesRegex(Fault, "differs"):
+            invalid.initialize(adopt_legacy=True)
+        with invalid.transaction(write=False) as tx:
+            self.assertEqual(tx.journal_version(), 1)
+
+    def test_empty_and_legacy_backup_restore_round_trips(self):
+        empty = self.store("empty")
+        empty_snapshot = self.root / "empty.zip"
+        backup(empty, empty_snapshot)
+        empty_restored = self.store("empty-restored")
+        restore(empty_restored, empty_snapshot)
+        with empty_restored.transaction(write=False) as tx:
+            self.assertFalse(tx.all())
+            self.assertTrue(tx.verify_journal())
+
+        legacy = self.legacy_store("backup-legacy")
+        legacy_snapshot = self.root / "legacy.zip"
+        with self.assertRaisesRegex(Fault, "--adopt-legacy"):
+            backup(legacy, legacy_snapshot)
+        with legacy.transaction(write=False) as tx:
+            legacy_state = (
+                tx.journal_version(),
+                tx.verify_legacy_journal(),
+                tx.sql("SELECT COUNT(*) AS n FROM journal").fetchone()["n"],
+            )
+        backup(legacy, legacy_snapshot, adopt_legacy=True)
+        with legacy.transaction(write=False) as tx:
+            self.assertEqual(
+                (
+                    tx.journal_version(),
+                    tx.verify_legacy_journal(),
+                    tx.sql("SELECT COUNT(*) AS n FROM journal").fetchone()["n"],
+                ),
+                legacy_state,
+            )
+        restored = self.store("legacy-restored")
+        restore(restored, legacy_snapshot)
+        with restored.transaction(write=False) as tx:
+            self.assertEqual(tx.get("legacy")["access"], "org")
+            self.assertTrue(tx.verify_journal())
+            baseline = json.loads(
+                tx.sql("SELECT subject FROM journal WHERE action='state.v2'")
+                .fetchone()["subject"]
+            )
+            self.assertEqual(baseline["source"], "signed-snapshot")
+
+        old_snapshot = self.root / "old-legacy.zip"
+        self.rewrite_snapshot(
+            legacy_snapshot,
+            old_snapshot,
+            legacy.key,
+            lambda data: data.pop("legacy_adoption"),
+        )
+        old_restored = self.store("old-legacy-restored")
+        restore(old_restored, old_snapshot)
+        with old_restored.transaction(write=False) as tx:
+            self.assertEqual(tx.get("legacy")["body"], {"claim": "legacy state"})
+            self.assertTrue(tx.verify_journal())
+
+    def test_initialized_empty_backup_is_read_only_and_restorable(self):
+        source = self.store("initialized-empty")
+        source.initialize()
+
+        def state():
+            with source.transaction(write=False) as tx:
+                self.assertTrue(
+                    all(
+                        tx.table_exists(name)
+                        for name in ("schema_versions", "nodes", "edges", "journal")
+                    )
+                )
+                return (
+                    tx.journal_version(),
+                    tx.verify_journal(),
+                    tx.sql("SELECT COUNT(*) AS n FROM nodes").fetchone()["n"],
+                    tx.sql("SELECT COUNT(*) AS n FROM edges").fetchone()["n"],
+                    tx.sql("SELECT COUNT(*) AS n FROM journal").fetchone()["n"],
+                )
+
+        before = state()
+        self.assertEqual(before, (0, "", 0, 0, 0))
+        snapshot = self.root / "initialized-empty.zip"
+        backup(source, snapshot)
+        self.assertEqual(state(), before)
+
+        restored = self.store("initialized-empty-restored")
+        restore(restored, snapshot)
+        with restored.transaction(write=False) as tx:
+            self.assertFalse(tx.all())
+            self.assertFalse(tx.sql("SELECT 1 FROM edges").fetchone())
+            self.assertTrue(tx.verify_journal())
+
+    def test_v2_snapshot_cannot_downgrade_during_restore(self):
+        current = self.store("current")
+        current.initialize()
+        with current.transaction() as tx:
+            tx.add("memory", {"value": 1}, id="record")
+        snapshot = self.root / "current.zip"
+        backup(current, snapshot)
+        downgraded = self.root / "downgraded.zip"
+        self.rewrite_snapshot(
+            snapshot,
+            downgraded,
+            current.key,
+            self.remove_v2_marker,
+        )
+
+        target = self.store("downgrade-target")
+        with self.assertRaisesRegex(Fault, "integrity"):
+            restore(target, downgraded)
+        with target.transaction(write=False) as tx:
+            self.assertFalse(tx.all())
+            self.assertFalse(tx.sql("SELECT 1 FROM journal").fetchone())
+
+
+class JournalHarness(_JournalCases, unittest.TestCase):
+    def store(self, name):
+        return Store(
+            str(self.root / (name + ".db")),
+            self.root / (name + "-files"),
+            "test integrity key",
+        )
+
+
+@unittest.skipUnless(
+    os.environ.get("COMPARTMENT_TEST_POSTGRES_DSN"),
+    "COMPARTMENT_TEST_POSTGRES_DSN is not set",
+)
+class PostgresJournalHarness(_JournalCases, unittest.TestCase):
+    @staticmethod
+    def drop_schema(dsn, schema):
+        import psycopg
+        from psycopg import sql
+
+        with psycopg.connect(dsn, autocommit=True) as db:
+            db.execute(
+                sql.SQL("DROP SCHEMA IF EXISTS {} CASCADE").format(
+                    sql.Identifier(schema)
+                )
+            )
+
+    def store(self, name):
+        import psycopg
+        from psycopg import sql
+
+        dsn = os.environ["COMPARTMENT_TEST_POSTGRES_DSN"]
+        schema = "compartment_test_" + uuid.uuid4().hex
+        with psycopg.connect(dsn, autocommit=True) as db:
+            db.execute(sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(schema)))
+        self.addCleanup(self.drop_schema, dsn, schema)
+        return _PostgresSchemaStore(
+            dsn,
+            self.root / (name + "-files"),
+            "test integrity key",
+            schema,
+        )
 
 
 class Harness(unittest.TestCase):

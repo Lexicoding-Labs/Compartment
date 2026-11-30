@@ -20,13 +20,45 @@ import httpx
 from pgserver import get_server
 
 from compartment.backup import backup, restore
-from compartment.store import Store
+from compartment.store import Fault, Store
 
 
 def port():
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         return str(sock.getsockname()[1])
+
+
+def authenticated_change_regression(store):
+    with store.transaction() as tx:
+        policy = tx.get("policy")
+        original_access = policy["access"]
+        budget = policy["body"]["budget_microusd"]
+        tx.change("policy", "release-test", budget_microusd=budget)
+        accepted_body = tx.get("policy")["body"]
+        journal_rows = tx.sql("SELECT COUNT(*) AS n FROM journal").fetchone()["n"]
+
+    with store.transaction() as tx:
+        tx.sql("UPDATE nodes SET access='operator/attacker' WHERE id='policy'")
+    try:
+        with store.transaction() as tx:
+            tx.change("policy", "release-test", budget_microusd=budget + 1)
+    except Fault:
+        pass
+    else:
+        raise AssertionError("tampered PostgreSQL update was accepted")
+
+    with store.transaction(write=False) as tx:
+        assert tx.get("policy")["body"] == accepted_body
+        assert tx.get("policy")["access"] == "operator/attacker"
+        assert (
+            tx.sql("SELECT COUNT(*) AS n FROM journal").fetchone()["n"]
+            == journal_rows
+        )
+    with store.transaction() as tx:
+        tx.sql("UPDATE nodes SET access=? WHERE id='policy'", (original_access,))
+    with store.transaction(write=False) as tx:
+        assert tx.verify_journal()
 
 
 def run_test(out, chromium, endpoint, model, exercise_fallback=False):
@@ -40,6 +72,7 @@ def run_test(out, chromium, endpoint, model, exercise_fallback=False):
             "PYTHONPATH": str(root),
             "ARTIFACT_DIR": str(tmp / "artifacts"),
             "AUDIT_KEY": secrets.token_hex(24),
+            "COMPARTMENT_ADOPT_LEGACY_AUDIT": "0",
             "LAB_ATTESTATION_KEY": secrets.token_hex(24),
             "OPERATOR_TOKEN": secrets.token_hex(24),
             "WORKER_TOKEN": secrets.token_hex(24),
@@ -331,6 +364,8 @@ def run_test(out, chromium, endpoint, model, exercise_fallback=False):
                     client, env, original, ctl, w, stop, start_control
                 )
                 stop(ctl)
+                authenticated_change_regression(original)
+                summary["postgres_authenticated_change"] = "pass"
                 backup(original, tmp / "backup.zip")
                 env["DATABASE_URL"] = servers[1].get_uri()
                 env["ARTIFACT_DIR"] = str(tmp / "restored-artifacts")
@@ -353,6 +388,7 @@ def run_test(out, chromium, endpoint, model, exercise_fallback=False):
                     "independent_reproduction": "pass",
                     "approval_and_ticket": "pass",
                     "authenticated_export": "pass",
+                    "authenticated_change_refusal": "pass",
                     "second_postgres_restore_and_new_run": "pass",
                 }
             (out / "live-verification.json").write_text(json.dumps(summary, indent=2))
