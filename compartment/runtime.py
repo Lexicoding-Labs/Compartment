@@ -4,7 +4,7 @@ import time
 
 from . import chat
 from . import coordination as coord
-from .contracts import validate
+from .contracts import validate, validate_ticket_receipt
 from .engine import (
     PLAYBOOK,
     allocate,
@@ -120,9 +120,7 @@ def sweep(tx):
                 )
     for n in tx.all("memory"):
         if n["body"]["expires"] <= now:
-            tx.sql("DELETE FROM edges WHERE src=? OR dst=?", (n["id"], n["id"]))
-            tx.sql("DELETE FROM nodes WHERE id=?", (n["id"],))
-            tx.audit("clock", "expire.memory", n["id"], {})
+            tx.delete(n["id"], "clock", "expire.memory")
 
 
 def claim(tx, worker, providers=()):
@@ -509,11 +507,14 @@ def finish(tx, tid, lease, result, attestation=None, attestation_key=None):
             "Reviewer verdict contradicts the reproduced check",
         )
     if step == "ticket":
+        intent = tx.get(b["intent"], "intent") if b.get("intent") else None
         require(
-            b.get("intent") and tx.get(b["intent"])["body"]["status"] == "confirmed",
+            intent and intent["body"]["status"] == "confirmed",
             "Dispatch receipt required",
         )
-        result = tx.get(b["intent"])["body"]["receipt"]
+        result = validate_ticket_receipt(
+            intent["body"]["receipt"], tid, intent["body"]["action"]
+        )
     validate(TOOLS[step], result)
     if step == "chat":
         tx.change(

@@ -2,7 +2,7 @@
 
 from typing import Literal
 
-from pydantic import BaseModel, Field, StrictBool, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, ValidationError
 
 from .store import Fault
 
@@ -50,8 +50,12 @@ class Plan(BaseModel):
 
 
 class Receipt(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
     id: str
     status: Literal["open"]
+    target: str
+    parameters: dict
 
 
 OUTPUTS = {
@@ -72,3 +76,19 @@ def validate(tool, result):
         raise Fault(
             "Worker output violates the registered " + tool + " contract", 422
         ) from exc
+
+
+def validate_ticket_receipt(result, key, action):
+    try:
+        receipt = Receipt.model_validate(result).model_dump()
+    except ValidationError as exc:
+        raise Fault("Ticket receipt violates the registered contract", 422) from exc
+    expected = {
+        "id": key,
+        "status": "open",
+        "target": action["target"],
+        "parameters": action["parameters"],
+    }
+    if receipt != expected:
+        raise Fault("Ticket receipt does not match the prepared intent")
+    return receipt

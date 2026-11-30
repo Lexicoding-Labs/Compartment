@@ -6,6 +6,7 @@ import time
 import zipfile
 from pathlib import Path
 
+from . import capacity
 from . import coordination as coord
 from .org import OWNERS, capable
 from .store import canonical, digest, require, uid
@@ -69,8 +70,18 @@ def task(tx, run, step, parent, deps=(), state="queued", **extra):
     return tid
 
 
-def start(tx, actor, objective=None, rules=None, mode="fixture", missing_ticket="ask"):
+def start(
+    tx,
+    actor,
+    objective=None,
+    rules=None,
+    mode="fixture",
+    missing_ticket="ask",
+    creator=None,
+):
     require(not tx.get("policy")["body"]["stopped"], "Emergency stop active")
+    creator = creator or actor
+    capacity.require_run_room(tx, actor, creator)
     rid = uid()
     tx.add(
         "run",
@@ -82,10 +93,11 @@ def start(tx, actor, objective=None, rules=None, mode="fixture", missing_ticket=
             "playbook_digest": digest(PLAYBOOK),
             "model_mode": mode,
             "missing_ticket": missing_ticket,
+            "created_by": creator,
         },
         id=rid,
         run=rid,
-        origin=actor,
+        origin=creator,
     )
     for rule in PLAYBOOK["rules"] if rules is None else rules:
         require(
